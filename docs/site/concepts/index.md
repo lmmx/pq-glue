@@ -23,3 +23,4 @@ memory used does not grow with the size of the files.
 - [Column orders](column-orders.md)
 - [Column encodings](column-encodings.md): writing a column in an encoding of its own
   with `write_parquet`
+- [Shared levels](shared-levels.md): writing nested tables for less CPU

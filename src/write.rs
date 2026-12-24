@@ -23,6 +23,8 @@ use parquet::file::metadata::SortingColumn;
 use parquet::file::properties::{CdcOptions, WriterProperties};
 use rayon::prelude::*;
 
+mod shared;
+
 use crate::concat::{Footer, Glue};
 use crate::error::{Error, Result};
 use crate::input::{check_same, Input};
@@ -60,6 +62,14 @@ pub struct WriteOptions {
     /// the bytes change: the values read back, their statistics and the schema are the
     /// same. See [`check_encoding`] for the encodings each physical type takes.
     pub column_encodings: Vec<(String, Encoding)>,
+    /// Encode the repetition and definition levels of a list or struct once for all the
+    /// leaf columns under it, by an encoder of this crate's own: the same file, byte for
+    /// byte, for less CPU the more leaf columns share their lists and structs (Wikidata's
+    /// claims, 93 leaf columns, in about a third). It encodes columns of strings, 64-bit
+    /// integers and floats under lists and structs, and leaves any others, each by itself,
+    /// to arrow-rs's column writers ([`unshared_columns`] names them). Without effect where
+    /// `compression` is not zstd, or with `content_defined_chunking`.
+    pub shared_levels: bool,
 }
 
 impl Default for WriteOptions {
@@ -73,6 +83,7 @@ impl Default for WriteOptions {
             content_defined_chunking: None,
             max_workers: None,
             column_encodings: Vec::new(),
+            shared_levels: false,
         }
     }
 }
@@ -101,14 +112,28 @@ fn write_in_pool(
     batches: Vec<RecordBatch>,
     options: &WriteOptions,
 ) -> Result<u64> {
-    let props = properties(&schema, &batches, options)?;
     let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
+    let shared = options.shared_levels
+        && options.content_defined_chunking.is_none()
+        && matches!(options.compression, Compression::ZSTD(_));
+    // One row group's sample is taken as it is encoded (its values are hashed once)
+    let one = rows <= options.max_row_group_rows.unwrap_or(ROW_GROUP_ROWS) as u64;
+    let sample = shared && options.adaptive_dictionary && one && shared::samples(&schema);
+    let props = properties(&schema, &batches, options, !sample)?;
     let row_groups = row_groups(
         batches,
         props.max_row_group_row_count().unwrap_or(usize::MAX),
     );
     let result = if props.content_defined_chunking().is_some() && !row_groups.is_empty() {
         write_glued(path, &schema, row_groups, props)
+    } else if shared {
+        File::create(path)
+            .map_err(Error::io(path))
+            .and_then(|file| {
+                shared::write(file, &schema, &row_groups, &props, sample)
+                    .map(|_| ())
+                    .map_err(Error::parquet(path))
+            })
     } else {
         write_columns(path, &schema, row_groups, props)
     };
@@ -125,11 +150,12 @@ fn write_in_pool(
 /// 20,000 rows: zstd compresses each page on its own, and pages of 20,000 fixed-width
 /// values (160 kB of Int64) compress worse. Each of `column_encodings`' columns takes its
 /// encoding, with no dictionary (an error names a column the schema lacks, or an encoding
-/// its physical type does not take).
+/// its physical type does not take). Without `sample`, the leaf columns are not sampled.
 fn properties(
     schema: &SchemaRef,
     batches: &[RecordBatch],
     options: &WriteOptions,
+    sample: bool,
 ) -> Result<WriterProperties> {
     let mut props = WriterProperties::builder()
         .set_compression(options.compression)
@@ -140,8 +166,9 @@ fn properties(
     if let Some(rows) = options.max_row_group_rows {
         props = props.set_max_row_group_row_count(Some(rows));
     }
-    if options.adaptive_dictionary {
-        for column in unrepeated_leaves(schema, options.spec_names, batches) {
+    if options.adaptive_dictionary && sample {
+        let batches: Vec<&[ArrayRef]> = batches.iter().map(RecordBatch::columns).collect();
+        for column in unrepeated_leaves(schema, options.spec_names, &batches) {
             props = props.set_column_dictionary_enabled(column, false);
         }
     }
@@ -152,6 +179,23 @@ fn properties(
             .set_column_encoding(column, encoding);
     }
     Ok(props.build())
+}
+
+/// The leaf columns of `schema`, by path (with `spec_names` as [`WriteOptions::spec_names`]),
+/// that [`WriteOptions::shared_levels`] does nothing for, being of types it leaves to
+/// arrow-rs. So a caller that counts on it can check that its schema has none.
+pub fn unshared_columns(schema: &SchemaRef, spec_names: bool) -> Result<Vec<String>> {
+    let failed = |e| Error::Option(format!("no Parquet schema for the columns: {e}"));
+    let descr = parquet::arrow::ArrowSchemaConverter::new()
+        .with_coerce_types(spec_names)
+        .convert(schema)
+        .map_err(failed)?;
+    let encoded = shared::encoded_types(schema).map_err(failed)?;
+    let columns = descr.columns().iter().zip(encoded);
+    Ok(columns
+        .filter(|(_, encoded)| !encoded)
+        .map(|(c, _)| c.path().string())
+        .collect())
 }
 
 /// The leaf columns of `schema` (its Parquet schema, with `spec_names` as
@@ -225,6 +269,12 @@ pub fn check_encoding(column: &str, physical: PhysicalType, encoding: Encoding) 
 /// Values sampled from each leaf column, from its first rows
 const DICTIONARY_SAMPLE: usize = 16_384;
 
+/// The fewest values a leaf column's sample says anything of
+const SAMPLE_MIN: usize = 128;
+
+/// arrow-rs's rows to a row group
+const ROW_GROUP_ROWS: usize = parquet::file::properties::DEFAULT_MAX_ROW_GROUP_ROW_COUNT;
+
 /// The Parquet leaf columns of `batches` whose sampled values are more than three
 /// quarters distinct (of at least 128 sampled), for which a dictionary costs a hash per
 /// value and grows the file until arrow-rs gives it up at its page size limit: Polars
@@ -235,7 +285,7 @@ const DICTIONARY_SAMPLE: usize = 16_384;
 fn unrepeated_leaves(
     schema: &SchemaRef,
     spec_names: bool,
-    batches: &[RecordBatch],
+    batches: &[&[ArrayRef]],
 ) -> Vec<parquet::schema::types::ColumnPath> {
     let Ok(descr) = parquet::arrow::ArrowSchemaConverter::new()
         .with_coerce_types(spec_names)
@@ -248,7 +298,7 @@ fn unrepeated_leaves(
         .iter()
         .map(|batch| {
             let mut leaves = Vec::new();
-            for column in batch.columns() {
+            for column in batch.iter() {
                 leaf_arrays(column, &mut leaves);
             }
             leaves
@@ -270,7 +320,7 @@ fn unrepeated_leaves(
                     break;
                 }
             }
-            sampled >= 128 && seen.len() * 4 > sampled * 3
+            sampled >= SAMPLE_MIN && seen.len() * 4 > sampled * 3
         })
         .map(|i| descr.column(i).path().clone())
         .collect()
@@ -740,7 +790,7 @@ mod tests {
         let options = cdc_options();
         for rows in [1, 63, 64, 65, 300] {
             let (schema, batches) = struct_batches(rows, rows as u64 + 7);
-            let props = properties(&schema, &batches, &options)
+            let props = properties(&schema, &batches, &options, true)
                 .unwrap()
                 .into_builder()
                 .set_max_row_group_row_count(Some(usize::MAX))

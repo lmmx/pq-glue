@@ -1,10 +1,12 @@
 //! The `pq_glue._pq_glue` Python extension module (feature `python`, built by maturin).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
-use arrow_schema::SchemaRef;
+use arrow_schema::{Schema, SchemaRef};
 use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::file::metadata::SortingColumn;
 use parquet::file::properties::CdcOptions;
@@ -13,7 +15,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict};
 
 use crate::error::Error;
-use crate::write::{write_batches, WriteOptions};
+use crate::write::{unshared_columns, write_batches, WriteOptions};
 
 impl From<Error> for PyErr {
     fn from(e: Error) -> Self {
@@ -189,7 +191,8 @@ fn column_encodings(columns: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Encodin
 #[pyo3(signature = (
     data, path, *, row_group_size=None, compression="zstd", compression_level=None,
     spec_names=true, adaptive_dictionary=true, sorting_columns=None,
-    content_defined_chunking=None, max_workers=None, column_encoding=None
+    content_defined_chunking=None, max_workers=None, column_encoding=None,
+    shared_levels=false
 ))]
 #[allow(clippy::too_many_arguments)]
 fn py_write_parquet(
@@ -205,6 +208,7 @@ fn py_write_parquet(
     content_defined_chunking: Option<Bound<'_, PyAny>>,
     max_workers: Option<usize>,
     column_encoding: Option<Bound<'_, PyAny>>,
+    shared_levels: bool,
 ) -> PyResult<u64> {
     if max_workers == Some(0) {
         return Err(PyValueError::new_err("max_workers must be at least 1"));
@@ -231,6 +235,7 @@ fn py_write_parquet(
             Some(c) => column_encodings(&c)?,
             None => Vec::new(),
         },
+        shared_levels,
     };
     // The stream read, and the batches encoded, without the GIL: a producer that needs
     // it (a Python record batch reader) takes it for itself
@@ -238,6 +243,31 @@ fn py_write_parquet(
         let batches = batches_of(reader)?;
         Ok(write_batches(&path, schema, batches, &options)?)
     })
+}
+
+/// The leaf columns of `schema` that `shared_levels` does nothing for. See
+/// `pq_glue/_pq_glue.pyi`.
+#[pyfunction]
+#[pyo3(name = "unshared_columns")]
+#[pyo3(signature = (schema, *, spec_names=true))]
+fn py_unshared_columns(schema: Bound<'_, PyAny>, spec_names: bool) -> PyResult<Vec<String>> {
+    if !schema.hasattr("__arrow_c_schema__")? {
+        return Err(PyTypeError::new_err(format!(
+            "Expected an Arrow schema with an __arrow_c_schema__ method, not {}",
+            schema.get_type().name()?
+        )));
+    }
+    let capsule = schema.call_method0("__arrow_c_schema__")?;
+    let capsule = capsule.cast::<PyCapsule>().map_err(|_| {
+        PyTypeError::new_err("__arrow_c_schema__ must return a PyCapsule named 'arrow_schema'")
+    })?;
+    let pointer = capsule.pointer_checked(Some(c"arrow_schema"))?;
+    // SAFETY: a capsule named `arrow_schema` holds an FFI_ArrowSchema (the Arrow PyCapsule
+    // interface), which lives as long as the capsule and is only read here
+    let schema = unsafe { pointer.cast::<FFI_ArrowSchema>().as_ref() };
+    let schema = Schema::try_from(schema)
+        .map_err(|e| PyValueError::new_err(format!("Invalid Arrow schema: {e}")))?;
+    Ok(unshared_columns(&Arc::new(schema), spec_names)?)
 }
 
 /// Read a Parquet file's row groups (all if `row_groups` is None), each decoded in
@@ -267,6 +297,7 @@ fn _pq_glue(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_concat_many, m)?)?;
     m.add_function(wrap_pyfunction!(py_write_parquet, m)?)?;
     m.add_function(wrap_pyfunction!(py_read_parquet, m)?)?;
+    m.add_function(wrap_pyfunction!(py_unshared_columns, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

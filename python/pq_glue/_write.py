@@ -31,6 +31,7 @@ def write_parquet(
     spec_names: bool = True,
     adaptive_dictionary: bool | None = None,
     column_encoding: Mapping[str, str] | None = None,
+    shared_levels: bool = False,
 ) -> int:
     """Write Arrow data to a Parquet file with the engine asked for; returns the rows written.
 
@@ -92,6 +93,13 @@ def write_parquet(
         binary); "native" and "parallel" also take "ALP" (floats). A dictionary is
         `adaptive_dictionary`'s to decide. An unknown column, or an encoding its type
         does not take, raises `ValueError`.
+    shared_levels
+        ("native", "parallel") Encode the levels of a list or struct once for all the leaf
+        columns under it: the same file, byte for byte, for less CPU where many leaf
+        columns share their lists and structs. It is for columns of strings, 64-bit
+        integers and floats; any others are encoded as without it, each by itself
+        (`unshared_columns` names them). Without effect with a `compression` other than
+        "zstd", or with `content_defined_chunking`. "pyarrow" rejects True.
 
     Returns
     -------
@@ -113,6 +121,8 @@ def write_parquet(
     elif engine == "pyarrow":
         if adaptive_dictionary:
             raise ValueError('engine "pyarrow" has no adaptive dictionary')
+        if shared_levels:
+            raise ValueError('engine "pyarrow" has no shared levels')
         return _pyarrow(
             data,
             Path(path),
@@ -143,6 +153,7 @@ def write_parquet(
         content_defined_chunking=content_defined_chunking,
         spec_names=spec_names,
         column_encoding=dict(column_encoding) if column_encoding else None,
+        shared_levels=shared_levels,
     )
 
 
