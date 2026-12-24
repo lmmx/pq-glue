@@ -1124,6 +1124,60 @@ mod tests {
         );
     }
 
+    /// A page is marked null in the page index when it holds no value, not when its nulls
+    /// are as many as its rows (parquet-rs before 60.2.0): a reader pruning by the page index
+    /// skips a page marked null, and with it the values it holds. The columns, each of 8 rows
+    /// of a list: `held` [null, i] (as many nulls as rows), `none` [null, null] (more nulls
+    /// than rows) and `some` [i, i].
+    #[test]
+    fn only_pages_without_values_are_marked_null() {
+        use arrow_array::types::Int64Type;
+        use parquet::file::page_index::column_index::ColumnIndexMetaData;
+        let column = |item: fn(i64) -> [Option<i64>; 2]| -> ArrayRef {
+            Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(
+                (0..8).map(|i| Some(item(i))),
+            ))
+        };
+        let batch = RecordBatch::try_from_iter([
+            ("held", column(|i| [None, Some(i)])),
+            ("none", column(|_| [None, None])),
+            ("some", column(|i| [Some(i), Some(i)])),
+        ])
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.parquet");
+        let glued = dir.path().join("glued.parquet");
+        let chunked = WriteOptions {
+            sorting_columns: None,
+            ..cdc_options()
+        };
+        for options in [WriteOptions::default(), chunked] {
+            write_batches(&out, batch.schema(), vec![batch.clone()], &options).unwrap();
+            crate::concat(&[out.clone(), out.clone()], &glued).unwrap();
+            for (path, row_groups) in [(&out, 1), (&glued, 2)] {
+                let md = metadata(&std::fs::read(path).unwrap());
+                assert_eq!(md.num_row_groups(), row_groups);
+                let index = md.page_index().unwrap();
+                for r in 0..row_groups {
+                    let pages = [0, 1, 2].map(|c| match index.column_index(r, c) {
+                        Some(ColumnIndexMetaData::INT64(i)) => {
+                            Some((i.is_null_page(0), i.min_value(0).copied(), i.null_count(0)))
+                        }
+                        _ => None,
+                    });
+                    assert_eq!(
+                        pages,
+                        [
+                            Some((false, Some(0), Some(8))),
+                            Some((true, None, Some(16))),
+                            Some((false, Some(0), Some(0))),
+                        ]
+                    );
+                }
+            }
+        }
+    }
+
     /// A failed write leaves no output.
     #[test]
     fn a_failed_write_is_removed() {

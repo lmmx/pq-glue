@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 use arrow_schema::SchemaRef;
 use parquet::basic::{Compression, Encoding, ZstdLevel};
@@ -55,7 +55,7 @@ fn job_error(dst: &Path, e: Error) -> PyErr {
 
 /// The stream of `data`, any object of the Arrow PyCapsule interface
 /// (`__arrow_c_stream__`: a pyarrow table or record batch reader, a Polars frame, ...).
-fn stream_of(data: &Bound<'_, PyAny>) -> PyResult<ArrowArrayStreamReader> {
+fn stream_of(data: &Bound<'_, PyAny>) -> PyResult<RecordBatchStreamReader> {
     if !data.hasattr("__arrow_c_stream__")? {
         return Err(PyTypeError::new_err(format!(
             "Expected Arrow data with an __arrow_c_stream__ method, not {}",
@@ -72,12 +72,12 @@ fn stream_of(data: &Bound<'_, PyAny>) -> PyResult<ArrowArrayStreamReader> {
     // SAFETY: a capsule named `arrow_array_stream` holds an FFI_ArrowArrayStream (the Arrow
     // PyCapsule interface); `from_raw` moves it out, leaving the capsule's released, as a
     // consumer of the interface does
-    unsafe { ArrowArrayStreamReader::from_raw(pointer.cast::<FFI_ArrowArrayStream>().as_ptr()) }
+    unsafe { RecordBatchStreamReader::from_raw(pointer.cast::<FFI_ArrowArrayStream>().as_ptr()) }
         .map_err(|e| PyValueError::new_err(format!("Invalid Arrow stream: {e}")))
 }
 
 /// The stream's record batches: their buffers are taken over, not copied.
-fn batches_of(reader: ArrowArrayStreamReader) -> PyResult<Vec<RecordBatch>> {
+fn batches_of(reader: RecordBatchStreamReader) -> PyResult<Vec<RecordBatch>> {
     reader
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| PyValueError::new_err(format!("Failed to read the Arrow stream: {e}")))
