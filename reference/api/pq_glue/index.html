@@ -1789,7 +1789,8 @@ version): see the documentation's engines page. An option an engine lacks raises
             <td>
               <div class="doc-md-description">
                 <p>Any object with an <code>__arrow_c_stream__</code> method: a pyarrow table or record batch
-reader, a Polars data frame, ...</p>
+reader, a Polars data frame, ... A dictionary column whose values are structs or
+lists is written as those values.</p>
               </div>
             </td>
             <td>

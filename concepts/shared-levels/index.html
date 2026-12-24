@@ -615,6 +615,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#structs-that-many-rows-repeat" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Structs that many rows repeat
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1075,6 +1086,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#structs-that-many-rows-repeat" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Structs that many rows repeat
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1140,6 +1162,16 @@ find out, ask which columns of a schema are of other types:</p>
 </code></pre></div>
 <p>It has no effect with a <code>compression</code> other than "zstd", or with
 <code>content_defined_chunking</code>, and the "pyarrow" engine does not have it.</p>
+<h2 id="structs-that-many-rows-repeat">Structs that many rows repeat<a class="headerlink" href="#structs-that-many-rows-repeat" title="Permanent link">&para;</a></h2>
+<p>Where many rows hold the same struct, as Wikidata's statements hold the same references, a
+column can keep each struct once and give every row its number: an Arrow dictionary whose
+values are structs (or lists).</p>
+<p><a class="autorefs autorefs-internal" title="            write_parquet" href="../../reference/api/pq_glue/#pq_glue.write_parquet"><code>write_parquet</code></a> writes such a dictionary as its values. Parquet has
+no other form for it, and the file is the one that the structs written out in full would
+give, byte for byte, its Arrow schema included. With <code>shared_levels</code>, and the other options as
+they are by default, the structs are never written out in memory. Each of their strings is
+looked up once, and only the levels and the indices are made for each row. Without it, or
+with more than one row group, the structs are written out first.</p>
 
 
 
