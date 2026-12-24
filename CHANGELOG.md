@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/lmmx/pq-glue/compare/v0.3.1...v0.4.0) - 2026-12-24
+
+### <!-- 1 -->Features
+
+- write_parquet's shared_levels, the levels of a list or struct encoded once for all its leaf columns ([#22](https://github.com/lmmx/pq-glue/pull/22))
+
 ## [0.3.1](https://github.com/lmmx/pq-glue/compare/v0.3.0...v0.3.1) - 2026-12-24
 
 ### <!-- 2 -->Bug Fixes
