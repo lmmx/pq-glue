@@ -12,13 +12,15 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch};
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, Encoding, Type as PhysicalType, ZstdLevel};
+use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::SortingColumn;
 use parquet::file::properties::{CdcOptions, WriterProperties};
 use rayon::prelude::*;
@@ -90,6 +92,11 @@ impl Default for WriteOptions {
 
 /// Write `batches`, of `schema`, to `path` (created or truncated) as `options` say, and
 /// return the rows written. The output is removed if the write fails.
+///
+/// A dictionary of structs or lists is written as the values its keys stand for, the file
+/// (its Arrow schema too) being that of the column with each value written out. With
+/// [`WriteOptions::shared_levels`], `adaptive_dictionary` and one row group, that costs
+/// little more than the levels and indices of the repeats: else they are written out first.
 pub fn write_batches(
     path: &Path,
     schema: SchemaRef,
@@ -113,12 +120,31 @@ fn write_in_pool(
     options: &WriteOptions,
 ) -> Result<u64> {
     let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
+    let keyed = plain_schema(&schema);
     let shared = options.shared_levels
         && options.content_defined_chunking.is_none()
         && matches!(options.compression, Compression::ZSTD(_));
     // One row group's sample is taken as it is encoded (its values are hashed once)
     let one = rows <= options.max_row_group_rows.unwrap_or(ROW_GROUP_ROWS) as u64;
-    let sample = shared && options.adaptive_dictionary && one && shared::samples(&schema);
+    let sample = shared
+        && options.adaptive_dictionary
+        && one
+        && shared::samples(keyed.as_ref().unwrap_or(&schema));
+    let (schema, batches) = match keyed {
+        None => (schema, batches),
+        // (as they are where nothing but the shared encoder reads them, else written out)
+        Some(plain) if sample => (plain, batches),
+        Some(plain) => {
+            let written_out = |b: RecordBatch| {
+                let columns = b.columns().iter().map(|c| shared::only_array(c, &[]));
+                RecordBatch::try_new(plain.clone(), columns.collect::<ParquetResult<_>>()?)
+                    .map_err(ParquetError::from)
+            };
+            let batches = batches.into_iter().map(written_out);
+            let batches = batches.collect::<ParquetResult<_>>();
+            (plain.clone(), batches.map_err(Error::parquet(path))?)
+        }
+    };
     let props = properties(&schema, &batches, options, !sample)?;
     let row_groups = row_groups(
         batches,
@@ -141,6 +167,33 @@ fn write_in_pool(
         let _ = std::fs::remove_file(path);
     }
     result.map(|()| rows)
+}
+
+/// `schema` as it is written, where it has a dictionary of structs or lists: arrow-rs writes
+/// none, and here such a column is written as its values, which a dictionary holds once each
+/// however many rows have them. None where it has none (a dictionary of any other type is
+/// arrow-rs's to write).
+pub(crate) fn plain_schema(schema: &SchemaRef) -> Option<SchemaRef> {
+    let fields: Fields = schema.fields().iter().map(|f| plain_field(f)).collect();
+    let metadata = schema.metadata().clone();
+    (fields != *schema.fields()).then(|| Arc::new(Schema::new_with_metadata(fields, metadata)))
+}
+
+fn plain_field(field: &Field) -> FieldRef {
+    let plain = plain_type(field.data_type());
+    Arc::new(field.clone().with_data_type(plain))
+}
+
+fn plain_type(t: &DataType) -> DataType {
+    match t {
+        DataType::Dictionary(_, values) if values.is_nested() => plain_type(values),
+        DataType::Struct(fields) => {
+            DataType::Struct(fields.iter().map(|f| plain_field(f)).collect())
+        }
+        DataType::List(item) => DataType::List(plain_field(item)),
+        DataType::LargeList(item) => DataType::LargeList(plain_field(item)),
+        t => t.clone(),
+    }
 }
 
 /// The writer properties for `batches`: with `spec_names`, the Parquet schema's list
@@ -185,6 +238,8 @@ fn properties(
 /// that [`WriteOptions::shared_levels`] does nothing for, being of types it leaves to
 /// arrow-rs. So a caller that counts on it can check that its schema has none.
 pub fn unshared_columns(schema: &SchemaRef, spec_names: bool) -> Result<Vec<String>> {
+    let plain = plain_schema(schema);
+    let schema = plain.as_ref().unwrap_or(schema);
     let failed = |e| Error::Option(format!("no Parquet schema for the columns: {e}"));
     let descr = parquet::arrow::ArrowSchemaConverter::new()
         .with_coerce_types(spec_names)

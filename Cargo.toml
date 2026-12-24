@@ -62,6 +62,7 @@ write = [
   "dep:arrow-array",
   "dep:arrow-buffer",
   "dep:arrow-schema",
+  "dep:arrow-select",
   "dep:rayon",
   "dep:rustc-hash",
   "dep:xxhash-rust",
