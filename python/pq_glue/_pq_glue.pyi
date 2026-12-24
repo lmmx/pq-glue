@@ -85,6 +85,7 @@ def write_parquet(
     content_defined_chunking: bool | Mapping[str, int] | None = None,
     max_workers: int | None = None,
     column_encoding: Mapping[str, str] | None = None,
+    shared_levels: bool = False,
 ) -> int:
     """Write Arrow data with arrow-rs: `pq_glue.write_parquet`'s native engines.
 
@@ -128,6 +129,9 @@ def write_parquet(
         Leaf columns written in an encoding of their own (by name, any case), with no
         dictionary: a dict of each leaf's path in the Parquet schema to its encoding,
         e.g. `{"statement_id": "DELTA_BYTE_ARRAY"}`. See `pq_glue.write_parquet`.
+    shared_levels
+        Encode the levels of a list or struct once for all the leaf columns under it: the
+        same bytes, for less CPU. See `pq_glue.write_parquet`.
 
     Returns
     -------
@@ -142,6 +146,32 @@ def write_parquet(
         If an option is invalid, or the data cannot be written.
     OSError
         If `path` cannot be written.
+    """
+
+def unshared_columns(schema: object, *, spec_names: bool = True) -> list[str]:
+    """Name the leaf columns that `write_parquet`'s `shared_levels` does nothing for.
+
+    They are of types it leaves to arrow-rs's own column writers. A caller that counts on
+    `shared_levels` for its speed can check that its schema has none.
+
+    Parameters
+    ----------
+    schema
+        Any object with an `__arrow_c_schema__` method: a pyarrow schema or table, ...
+    spec_names
+        As `write_parquet`'s: how list and map groups are named in the paths.
+
+    Returns
+    -------
+    list[str]
+        The columns' paths in the Parquet schema (`"a.b"`, `"xs.list.element"`).
+
+    Raises
+    ------
+    TypeError
+        If `schema` is not an Arrow schema of the PyCapsule interface.
+    ValueError
+        If the schema has a type that Parquet does not.
     """
 
 def read_parquet(

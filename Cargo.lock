@@ -629,6 +629,7 @@ dependencies = [
  "rustc-hash",
  "tempfile",
  "xxhash-rust",
+ "zstd",
 ]
 
 [[package]]

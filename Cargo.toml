@@ -19,6 +19,7 @@ name = "pq_glue"
 # parquet depends on, holds small inputs read whole). The `write` feature (Arrow record
 # batches written to Parquet) adds Arrow, zstd and snappy
 arrow-array = { optional = true, version = "60.2.0" }
+arrow-buffer = { optional = true, version = "60.2.0" }
 arrow-schema = { optional = true, version = "60.2.0" }
 arrow-select = { optional = true, version = "60.2.0" }
 bytes = "1.10"
@@ -27,6 +28,7 @@ pyo3 = { features = ["abi3-py310"], optional = true, version = "0.29" }
 rayon = { optional = true, version = "1.11.0" }
 rustc-hash = { optional = true, version = "2" }
 xxhash-rust = { features = ["xxh64"], optional = true, version = "0.8.15" }
+zstd = { default-features = false, optional = true, version = "0.14" }
 
 [dev-dependencies]
 arrow-array = "60.2.0"
@@ -58,10 +60,12 @@ read = [
 # encoded in parallel
 write = [
   "dep:arrow-array",
+  "dep:arrow-buffer",
   "dep:arrow-schema",
   "dep:rayon",
   "dep:rustc-hash",
   "dep:xxhash-rust",
+  "dep:zstd",
   "parquet/arrow",
   "parquet/snap",
   "parquet/zstd",

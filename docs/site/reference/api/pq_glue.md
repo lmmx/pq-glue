@@ -5,6 +5,7 @@ description: "The pq_glue Python package: concat, concat_many, write_parquet and
 # pq_glue
 
 For when to give `write_parquet` a `column_encoding`, and what it changes, see
-[Column encodings](../../concepts/column-encodings.md).
+[Column encodings](../../concepts/column-encodings.md), and for its `shared_levels`,
+[Shared levels](../../concepts/shared-levels.md).
 
 ::: pq_glue
