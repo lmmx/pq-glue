@@ -17,6 +17,7 @@ version of a page of https://lmmx.github.io/pq-glue/.
 - [What is copied](<https://lmmx.github.io/pq-glue/concepts/copying/index.md>): The parts of the output file and their sources, the requirements on the inputs, and the cases concat refuses.
 - [Column orders](<https://lmmx.github.io/pq-glue/concepts/column-orders/index.md>): Why pq-glue rewrites the footer's column orders, so that copied float statistics stay readable.
 - [Column encodings](<https://lmmx.github.io/pq-glue/concepts/column-encodings/index.md>): Why and when to write a column in an encoding of its own with write_parquet's column_encoding, how DELTA_BYTE_ARRAY stores strings, and what it saved on Wikidata's claims.
+- [Shared levels](<https://lmmx.github.io/pq-glue/concepts/shared-levels/index.md>): What write_parquet's shared_levels does, which columns it is for, and what happens to the others.
 
 ## Get started
 
