@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/lmmx/pq-glue/compare/v0.3.0...v0.3.1) - 2026-12-24
+
+### <!-- 2 -->Bug Fixes
+
+- arrow-rs 60.2.0, whose page index marks a page null only if it holds no value ([#21](https://github.com/lmmx/pq-glue/pull/21))
+
+### <!-- 4 -->Documentation
+
+- Column encodings, a concepts page on write_parquet's column_encoding ([#15](https://github.com/lmmx/pq-glue/pull/15))
+
 ## [0.3.0](https://github.com/lmmx/pq-glue/compare/v0.2.0...v0.3.0) - 2026-10-26
 
 ### <!-- 1 -->Features
