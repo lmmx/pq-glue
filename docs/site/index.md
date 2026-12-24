@@ -74,6 +74,8 @@ pq.write_table(
 - [Column encodings](concepts/column-encodings.md): when to write a column in an
   encoding of its own, such as `DELTA_BYTE_ARRAY` for sorted ids, and what it saved on
   Wikidata's claims.
+- [Shared levels](concepts/shared-levels.md): how to write a table of many nested columns
+  faster, as the same file.
 - [Benchmarks](benchmarks.md): pq-glue against Polars and pyarrow, on generated files
   and on Wikidata claims.
 
