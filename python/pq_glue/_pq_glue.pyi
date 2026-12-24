@@ -101,7 +101,8 @@ def write_parquet(
     ----------
     data
         Any object with an `__arrow_c_stream__` method: a pyarrow table or record batch
-        reader, a Polars data frame, ...
+        reader, a Polars data frame, ... A dictionary column whose values are structs or
+        lists is written as those values.
     path
         The file to write, created or truncated. It is removed if the write fails.
     row_group_size

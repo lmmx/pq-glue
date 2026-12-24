@@ -48,3 +48,16 @@ schema = pa.schema([("id", pa.string()), ("snaks", pa.list_(snak))])
 
 It has no effect with a `compression` other than "zstd", or with
 `content_defined_chunking`, and the "pyarrow" engine does not have it.
+
+## Structs that many rows repeat
+
+Where many rows hold the same struct, as Wikidata's statements hold the same references, a
+column can keep each struct once and give every row its number: an Arrow dictionary whose
+values are structs (or lists).
+
+[`write_parquet`][pq_glue.write_parquet] writes such a dictionary as its values. Parquet has
+no other form for it, and the file is the one that the structs written out in full would
+give, byte for byte, its Arrow schema included. With `shared_levels`, and the other options as
+they are by default, the structs are never written out in memory. Each of their strings is
+looked up once, and only the levels and the indices are made for each row. Without it, or
+with more than one row group, the structs are written out first.

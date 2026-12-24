@@ -18,6 +18,10 @@
 //! page, one with an encoding of its own or a NaN. So arrow-rs keeps the rules on where a
 //! page ends and on every type not named above.
 //!
+//! A dictionary of structs or lists ([`super::plain_schema`]) is walked by its keys: a value
+//! that many rows have is in memory once, its levels are read and its strings hashed from
+//! there, and only the levels and the indices are written out for each row that has it.
+//!
 //! What is repeated from arrow-rs is what `tests::same_files` compares, file by file, with
 //! the arrow-rs in Cargo.lock. Another version may choose other bytes for the same values, as
 //! 60.2.0 did (it moved the dictionary page to the front of a chunk's encoding statistics):
@@ -32,6 +36,7 @@ use arrow_array::types::{Float64Type, Int64Type};
 use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatch, StructArray};
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
+use arrow_select::take::take;
 use bytes::Bytes;
 use parquet::arrow::arrow_writer::{compute_leaves, ArrowColumnChunk};
 use parquet::arrow::{ArrowSchemaConverter, ArrowWriter};
@@ -50,7 +55,7 @@ use parquet::schema::types::ColumnDescPtr;
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 
-use super::{DICTIONARY_SAMPLE, SAMPLE_MIN};
+use super::{plain_field, plain_type, DICTIONARY_SAMPLE, SAMPLE_MIN};
 
 /// arrow-rs's limits on a data page's and a dictionary page's bytes, and the length its
 /// statistics' strings are cut to
@@ -110,7 +115,8 @@ fn is_leaf(t: &DataType) -> bool {
 }
 
 /// Write `row_groups` to `file`: what that [`super::write_columns`] writes, `props`
-/// compressing with zstd. With `sample` (for one row group), `props` do not say which leaf
+/// compressing with zstd. `schema` is the file's, and a nested column it has may be a
+/// dictionary's in the batches. With `sample` (for one row group), `props` do not say which leaf
 /// columns take no dictionary, and that is decided here.
 ///
 /// As there, up to a row group per thread is encoded at a time, each column a task. Returns
@@ -143,7 +149,14 @@ pub(super) fn write(
                         }
                         let root = Arc::new(Node::root(&arrays));
                         let mut columns = Vec::new();
-                        walk(schema.field(c), arrays, &root, &mut vec![c], &mut columns);
+                        walk(
+                            schema.field(c),
+                            arrays,
+                            &root,
+                            None,
+                            &mut vec![c],
+                            &mut columns,
+                        );
                         columns
                     })
                     .collect()
@@ -255,6 +268,15 @@ struct Node {
     /// one with no nulls (if it may not have any, and if it may)
     nulls: OnceLock<Levels>,
     valid: [OnceLock<Levels>; 2],
+    /// What `met` finds
+    met: OnceLock<Vec<Met>>,
+}
+
+/// The elements of a [`Part`], each once, in the order the entries first have them, and how
+/// many entries have each of the arrays' elements
+struct Met {
+    firsts: Vec<u32>,
+    times: Vec<u32>,
 }
 
 /// The repetition levels, shared by the structs of one list
@@ -269,7 +291,8 @@ struct Part {
     /// Entries of `def`, and those of them present
     entries: usize,
     elements: usize,
-    /// The elements' indexes in this batch's arrays: from `first` up, or as listed
+    /// The elements' indexes in this batch's arrays: from `first` up, or as listed (in any
+    /// order, and an index more than once, under a dictionary)
     first: usize,
     listed: Option<Vec<u32>>,
 }
@@ -282,7 +305,7 @@ struct Levels {
 
 impl Node {
     fn new(rep: Arc<Rep>, def: Vec<u8>, present: u8, parts: Vec<Part>) -> Self {
-        let (nulls, valid) = Default::default();
+        let (nulls, valid, met) = Default::default();
         Node {
             rep,
             def,
@@ -290,6 +313,7 @@ impl Node {
             parts,
             nulls,
             valid,
+            met,
         }
     }
 
@@ -310,6 +334,19 @@ impl Node {
             encoded: OnceLock::new(),
         };
         Node::new(Arc::new(rep), vec![0; rows], 0, parts)
+    }
+
+    /// The node for the values of a dictionary, whose keys are the elements here (none null)
+    fn values(&self, keys: &[Vec<usize>]) -> Node {
+        let parts = self.parts.iter().zip(keys);
+        let parts = parts.map(|(part, keys)| Part {
+            entries: part.entries,
+            elements: part.elements,
+            first: 0,
+            listed: Some(part.elements().map(|i| keys[i] as u32).collect()),
+        });
+        let parts = parts.collect();
+        Node::new(self.rep.clone(), self.def.clone(), self.present, parts)
     }
 
     /// The node for the fields of `arrays`, structs that are the elements here
@@ -422,11 +459,16 @@ impl Node {
                         d + (p & valid) as u8
                     }));
                 }
+                (Some(_), Some(listed)) if listed.is_empty() => def.extend(entries),
                 (Some(nulls), Some(listed)) => {
-                    let mut listed = listed.iter();
+                    // (likewise)
+                    let (bits, last) = (nulls.inner(), listed.len() - 1);
+                    let mut k = 0;
                     def.extend(entries.iter().map(|&d| {
                         let p = d == self.present;
-                        d + (p && nulls.is_valid(*listed.next().unwrap() as usize)) as u8
+                        let valid = bits.value(listed[k.min(last)] as usize);
+                        k += p as usize;
+                        d + (p & valid) as u8
                     }));
                 }
             }
@@ -440,6 +482,24 @@ impl Node {
             true => self.def_below(&vec![None; self.parts.len()]),
             false => self.def.clone(),
         }
+    }
+
+    /// Each part's elements by when they are first met, for the leaves under a dictionary,
+    /// whose arrays are as long as `arrays`
+    fn met(&self, arrays: &[ArrayRef]) -> &[Met] {
+        self.met.get_or_init(|| {
+            let met = |(part, array): (&Part, &ArrayRef)| {
+                let (mut firsts, mut times) = (Vec::new(), vec![0; array.len()]);
+                for i in part.elements() {
+                    if times[i] == 0 {
+                        firsts.push(i as u32);
+                    }
+                    times[i] += 1;
+                }
+                Met { firsts, times }
+            };
+            self.parts.iter().zip(arrays).map(met).collect()
+        })
     }
 
     fn rep_levels(&self) -> &Levels {
@@ -486,7 +546,8 @@ impl Part {
         let first = listed.first().map_or(0, |&i| i as usize);
         let run = listed
             .last()
-            .is_none_or(|&l| l as usize + 1 - first == listed.len());
+            .is_none_or(|&l| l as usize + 1 == first + listed.len())
+            && listed.windows(2).all(|w| w[1] == w[0] + 1);
         let elements = listed.len();
         Part {
             entries: self.entries,
@@ -515,6 +576,68 @@ struct Leaf {
     arrays: Vec<ArrayRef>,
     nullable: bool,
     route: Vec<usize>,
+    keyed: Option<Arc<Keyed>>,
+}
+
+/// A dictionary of structs or lists that leaves are under
+struct Keyed {
+    /// Each batch's keys and values, all it has
+    keys: Vec<Vec<usize>>,
+    values: Vec<ArrayRef>,
+    /// The length of the way to it from the table
+    depth: usize,
+    /// Whether every key is a row's
+    whole: bool,
+}
+
+impl Keyed {
+    /// The dictionary that `arrays` are, for the elements of `node`; None if it has a null
+    /// key, or more values than are numbered here
+    fn new(arrays: &[ArrayRef], node: &Node, depth: usize) -> Option<Self> {
+        let (mut keys, mut values) = (Vec::new(), Vec::new());
+        for array in arrays {
+            let array = array.as_any_dictionary();
+            let (n, of) = (array.keys().len(), array.values());
+            if array.keys().null_count() > 0 || of.len() > u32::MAX as usize {
+                return None;
+            }
+            // (with no values there are no keys, which `normalized_keys` does not take)
+            keys.push(if n == 0 {
+                Vec::new()
+            } else {
+                array.normalized_keys()
+            });
+            values.push(of.clone());
+        }
+        let elements: usize = node.parts.iter().map(|p| p.elements).sum();
+        Some(Keyed {
+            whole: elements == keys.iter().map(Vec::len).sum::<usize>(),
+            keys,
+            values,
+            depth,
+        })
+    }
+
+    /// The lists on the way from batch `b`'s values to the leaf at `route`, and whether a
+    /// struct on it is null somewhere
+    fn lists(&self, b: usize, route: &[usize]) -> (Vec<&ArrayRef>, bool) {
+        let (mut lists, mut nulls) = (Vec::new(), false);
+        let (mut array, mut route) = (&self.values[b], &route[self.depth..]);
+        loop {
+            match array.data_type() {
+                DataType::Struct(_) => {
+                    nulls |= array.null_count() > 0;
+                    array = array.as_struct().column(route[0]);
+                    route = &route[1..];
+                }
+                DataType::List(_) | DataType::LargeList(_) => {
+                    lists.push(array);
+                    array = list_values(array);
+                }
+                _ => return (lists, nulls),
+            }
+        }
+    }
 }
 
 /// The columns under `field`, in Parquet's order. A field is arrow-rs's if it is of a type
@@ -523,6 +646,7 @@ fn walk(
     field: &Field,
     arrays: Vec<ArrayRef>,
     node: &Arc<Node>,
+    keyed: Option<&Arc<Keyed>>,
     route: &mut Vec<usize>,
     columns: &mut Vec<Column>,
 ) {
@@ -531,13 +655,28 @@ fn walk(
         columns.push(Column::Other(route.clone()));
         return;
     }
+    if arrays.iter().any(is_keyed) {
+        // (one in another is arrow-rs's: `Keyed` counts on each key being one row's at most)
+        let new = match keyed {
+            None => Keyed::new(&arrays, node, route.len()),
+            Some(_) => None,
+        };
+        match new {
+            Some(new) => {
+                let (node, values) = (Arc::new(node.values(&new.keys)), new.values.clone());
+                walk(field, values, &node, Some(&Arc::new(new)), route, columns);
+            }
+            None => columns.push(Column::Other(route.clone())),
+        }
+        return;
+    }
     let below = match field.data_type() {
         DataType::Struct(fields) if !fields.is_empty() => {
             let below = Arc::new(node.fields(&arrays, nullable));
             for (i, f) in fields.iter().enumerate() {
                 let child = arrays.iter().map(|a| a.as_struct().column(i).clone());
                 route.push(i);
-                walk(f, child.collect(), &below, route, columns);
+                walk(f, child.collect(), &below, keyed, route, columns);
                 route.pop();
             }
             return;
@@ -551,6 +690,7 @@ fn walk(
                 arrays,
                 nullable,
                 route,
+                keyed: keyed.cloned(),
             }));
             return;
         }
@@ -559,7 +699,7 @@ fn walk(
     match below {
         Some((item, below)) => {
             let items = arrays.iter().map(|a| list_values(a).clone()).collect();
-            walk(item, items, &Arc::new(below), route, columns)
+            walk(item, items, &Arc::new(below), keyed, route, columns)
         }
         None => columns.push(Column::Other(route.clone())),
     }
@@ -568,6 +708,10 @@ fn walk(
 /// Whether a field of `array` that may not be null is, as Arrow lets it be where its parent
 /// is
 fn required_nulls(field: &Field, array: &ArrayRef) -> bool {
+    if is_keyed(array) {
+        return !field.is_nullable() && array.logical_null_count() > 0
+            || required_nulls(field, array.as_any_dictionary().values());
+    }
     !field.is_nullable() && array.logical_null_count() > 0
         || match field.data_type() {
             DataType::Struct(fields) => {
@@ -584,11 +728,27 @@ fn required_nulls(field: &Field, array: &ArrayRef) -> bool {
         }
 }
 
+/// Whether `array` is a dictionary of structs or lists
+fn is_keyed(array: &ArrayRef) -> bool {
+    matches!(array.data_type(), DataType::Dictionary(_, v) if v.is_nested())
+}
+
 /// The items of a list array, of either width of offsets
 fn list_values(array: &ArrayRef) -> &ArrayRef {
     match array.data_type() {
         DataType::List(_) => array.as_list::<i32>().values(),
         _ => array.as_list::<i64>().values(),
+    }
+}
+
+/// Where the items of the lists `from..to` are among all the items
+fn items_of(lists: &ArrayRef, from: usize, to: usize) -> (usize, usize) {
+    fn at<O: OffsetSizeTrait>(lists: &ArrayRef, i: usize) -> usize {
+        lists.as_list::<O>().value_offsets()[i].as_usize()
+    }
+    match lists.data_type() {
+        DataType::List(_) => (at::<i32>(lists, from), at::<i32>(lists, to)),
+        _ => (at::<i64>(lists, from), at::<i64>(lists, to)),
     }
 }
 
@@ -832,6 +992,8 @@ trait Source {
     /// PLAIN's bytes for a value, and those of them that compare (a string's length does
     /// not)
     const STRINGS: bool;
+    /// The bytes of a string's length before it
+    const PREFIX: usize = if Self::STRINGS { 4 } else { 0 };
     fn value(&self, i: usize) -> &[u8];
     fn less(a: &[u8], b: &[u8]) -> bool;
 }
@@ -895,63 +1057,44 @@ fn gather<S: Source>(
     count: usize,
     mut dictionary: Option<bool>,
 ) -> Gathered {
-    let mut table = Table::new();
-    let mut plain: Vec<u8> = Vec::new();
-    let mut starts: Vec<u32> = vec![0];
-    let mut indices: Vec<u32> = Vec::with_capacity(count);
-    let mut range: Option<(Vec<u8>, Vec<u8>)> = None;
-    let mut bytes = 0;
-    let prefix = if S::STRINGS { 4 } else { 0 };
-    let put = |plain: &mut Vec<u8>, v: &[u8]| {
-        if S::STRINGS {
-            plain.extend_from_slice(&(v.len() as u32).to_le_bytes());
-        }
-        plain.extend_from_slice(v);
-    };
-    let mut widen = |v: &[u8]| match &mut range {
-        None => range = Some((v.to_vec(), v.to_vec())),
-        Some((low, high)) => {
-            if S::less(v, low) {
-                *low = v.to_vec();
-            } else if S::less(high, v) {
-                *high = v.to_vec();
-            }
-        }
-    };
     if dictionary.is_none() && count < SAMPLE_MIN {
         dictionary = Some(true);
     }
     let sample = count.min(DICTIONARY_SAMPLE);
+    if leaf.keyed.is_some() && dictionary != Some(false) {
+        match gather_by_key(leaf, sources, count) {
+            Some(found) => {
+                // (entries are numbered as they are first met)
+                let met = || found.indices[..sample].iter().max().map_or(0, |&e| e + 1);
+                if dictionary.unwrap_or_else(|| met() as usize * 4 <= sample * 3) {
+                    return found.values::<S>();
+                }
+                dictionary = Some(false);
+            }
+            None if dictionary == Some(true) => return Gathered::ForArrowRs { dictionary: true },
+            None => {}
+        }
+    }
     if dictionary != Some(false) {
+        let mut found = Entries::new(count);
         let mut full = false;
         each(leaf, |b, i| {
             let v = sources[b].value(i);
-            bytes += v.len() as i64;
-            let entry_is = |e: u32| {
-                let (from, to) = (starts[e as usize], starts[e as usize + 1]);
-                &plain[from as usize + prefix..to as usize] == v
-            };
-            // (many a value is the one before it)
-            let (entry, new) = match indices.last() {
-                Some(&last) if entry_is(last) => (last, false),
-                _ => table.find(hash_bytes(v), entry_is),
-            };
-            if new {
-                put(&mut plain, v);
-                starts.push(plain.len() as u32);
+            let entry = found.entry::<S>(v, found.indices.last().copied());
+            found.bytes += v.len() as i64;
+            found.indices.push(entry);
+            if found.indices.len() == sample && dictionary.is_none() {
+                dictionary = Some(found.table.entries * 4 <= sample * 3);
             }
-            indices.push(entry);
-            if indices.len() == sample && dictionary.is_none() {
-                dictionary = Some(table.entries * 4 <= sample * 3);
-            }
-            full = plain.len() >= PAGE_LIMIT;
+            full = found.plain.len() >= PAGE_LIMIT;
             !full && dictionary != Some(false)
         });
         if full && dictionary.is_none() {
             // The rest of the sample decides
-            let mut left = sample - indices.len();
+            let mut left = sample - found.indices.len();
             let mut seen = FxHashSet::default();
-            let mut skip = indices.len();
+            let mut skip = found.indices.len();
+            let (table, starts, plain) = (&mut found.table, &found.starts, &found.plain);
             each(leaf, |b, i| {
                 if skip > 0 {
                     skip -= 1;
@@ -961,7 +1104,7 @@ fn gather<S: Source>(
                 let known = seen.contains(v) || {
                     let (_, new) = table.find(hash_bytes(v), |e| {
                         starts.get(e as usize + 1).is_some_and(|&to| {
-                            &plain[starts[e as usize] as usize + prefix..to as usize] == v
+                            &plain[starts[e as usize] as usize + S::PREFIX..to as usize] == v
                         })
                     });
                     !new
@@ -972,45 +1115,167 @@ fn gather<S: Source>(
                 left -= 1;
                 left > 0
             });
-            dictionary = Some(table.entries * 4 <= sample * 3);
+            dictionary = Some(found.table.entries * 4 <= sample * 3);
         }
         if dictionary == Some(true) {
-            let width = bits(table.entries.saturating_sub(1));
-            // arrow-rs's estimate of the page, its RleEncoder::max_buffer_size
-            let eights = indices.len().div_ceil(8);
-            let page = 1 + eights * (1 + width).max(1 + width.div_ceil(8));
-            if full || page >= PAGE_LIMIT || width > 16 {
+            if full {
                 return Gathered::ForArrowRs { dictionary: true };
             }
-            starts
-                .windows(2)
-                .for_each(|w| widen(&plain[w[0] as usize + prefix..w[1] as usize]));
-        } else {
-            plain.clear();
-            bytes = 0;
+            return found.values::<S>();
         }
     }
-    if dictionary == Some(false) {
-        let mut full = false;
-        each(leaf, |b, i| {
-            let v = sources[b].value(i);
-            bytes += v.len() as i64;
-            put(&mut plain, v);
-            widen(v);
-            full = plain.len() >= PAGE_LIMIT;
-            !full
-        });
-        if full {
-            return Gathered::ForArrowRs { dictionary: false };
-        }
+    let (mut plain, mut bytes, mut range, mut full) = (Vec::new(), 0, None, false);
+    each(leaf, |b, i| {
+        let v = sources[b].value(i);
+        bytes += v.len() as i64;
+        put::<S>(&mut plain, v);
+        widen::<S>(&mut range, v);
+        full = plain.len() >= PAGE_LIMIT;
+        !full
+    });
+    if full {
+        return Gathered::ForArrowRs { dictionary: false };
     }
     Gathered::Values(Values {
         plain,
-        entries: table.entries,
-        indices: (dictionary == Some(true)).then_some(indices),
+        entries: 0,
+        indices: None,
         range,
         bytes: S::STRINGS.then_some(bytes),
     })
+}
+
+/// A dictionary as it is made: its entries, and the index of each of the leaf's values
+struct Entries {
+    table: Table,
+    plain: Vec<u8>,
+    /// Where each entry is in `plain`, and where the last ends
+    starts: Vec<u32>,
+    indices: Vec<u32>,
+    /// The bytes of all the values
+    bytes: i64,
+}
+
+impl Entries {
+    fn new(count: usize) -> Self {
+        Entries {
+            table: Table::new(),
+            plain: Vec::new(),
+            starts: vec![0],
+            indices: Vec::with_capacity(count),
+            bytes: 0,
+        }
+    }
+
+    /// The entry of `v`, a new one if it has none. `last` is that of the value before it,
+    /// which many a value is the same as.
+    #[inline]
+    fn entry<S: Source>(&mut self, v: &[u8], last: Option<u32>) -> u32 {
+        let (plain, starts) = (&self.plain, &self.starts);
+        let entry_is = |e: u32| {
+            let (from, to) = (starts[e as usize], starts[e as usize + 1]);
+            &plain[from as usize + S::PREFIX..to as usize] == v
+        };
+        let (entry, new) = match last {
+            Some(last) if entry_is(last) => (last, false),
+            _ => self.table.find(hash_bytes(v), entry_is),
+        };
+        if new {
+            put::<S>(&mut self.plain, v);
+            self.starts.push(self.plain.len() as u32);
+        }
+        entry
+    }
+
+    /// The column's values, if the page of them is under its limit (their dictionary being
+    /// under its own)
+    fn values<S: Source>(self) -> Gathered {
+        let entries = self.table.entries;
+        let width = bits(entries.saturating_sub(1));
+        // arrow-rs's estimate of the page, its RleEncoder::max_buffer_size
+        let eights = self.indices.len().div_ceil(8);
+        let page = 1 + eights * (1 + width).max(1 + width.div_ceil(8));
+        if page >= PAGE_LIMIT || width > 16 {
+            return Gathered::ForArrowRs { dictionary: true };
+        }
+        let mut range = None;
+        for w in self.starts.windows(2) {
+            let v = &self.plain[w[0] as usize + S::PREFIX..w[1] as usize];
+            widen::<S>(&mut range, v);
+        }
+        Gathered::Values(Values {
+            plain: self.plain,
+            entries,
+            indices: Some(self.indices),
+            range,
+            bytes: S::STRINGS.then_some(self.bytes),
+        })
+    }
+}
+
+/// The dictionary of a leaf that is under one of structs or lists: each value those have is
+/// looked up once, when it is first met, and every row's indices are written from where its
+/// values are. None if the dictionary is over its limit.
+fn gather_by_key<S: Source>(leaf: &Leaf, sources: &[S], count: usize) -> Option<Entries> {
+    /// The entry of a null, which has no index
+    const NULL: u32 = u32::MAX;
+    let mut found = Entries::new(count);
+    let (mut last, mut entries) = (None, Vec::new());
+    let parts = leaf.node.parts.iter().zip(leaf.node.met(&leaf.arrays));
+    for ((part, met), (array, source)) in parts.zip(leaf.arrays.iter().zip(sources)) {
+        let nulls = some_nulls(array);
+        entries.clear();
+        entries.resize(array.len(), NULL);
+        for i in met.firsts.iter().map(|&i| i as usize) {
+            if nulls.is_some_and(|n| n.is_null(i)) {
+                continue;
+            }
+            let v = source.value(i);
+            let entry = found.entry::<S>(v, last);
+            if found.plain.len() >= PAGE_LIMIT {
+                return None;
+            }
+            (entries[i], last) = (entry, Some(entry));
+            found.bytes += v.len() as i64 * met.times[i] as i64;
+        }
+        if nulls.is_none() {
+            found.indices.extend(part.elements().map(|i| entries[i]));
+            continue;
+        }
+        // (each is written, and the next over it where it was a null: no branch on which)
+        let mut at = found.indices.len();
+        found.indices.resize(at + part.elements, 0);
+        for i in part.elements() {
+            found.indices[at] = entries[i];
+            at += (entries[i] != NULL) as usize;
+        }
+        found.indices.truncate(at);
+    }
+    Some(found)
+}
+
+/// Append `v` as Parquet's PLAIN encoding has it
+#[inline]
+fn put<S: Source>(plain: &mut Vec<u8>, v: &[u8]) {
+    if S::STRINGS {
+        plain.extend_from_slice(&(v.len() as u32).to_le_bytes());
+    }
+    plain.extend_from_slice(v);
+}
+
+/// Widen a column's least and greatest values to `v`
+#[inline]
+fn widen<S: Source>(range: &mut Option<(Vec<u8>, Vec<u8>)>, v: &[u8]) {
+    match range {
+        None => *range = Some((v.to_vec(), v.to_vec())),
+        Some((low, high)) => {
+            if S::less(v, low) {
+                *low = v.to_vec();
+            } else if S::less(high, v) {
+                *high = v.to_vec();
+            }
+        }
+    }
 }
 
 /// Call `f` with the batch and index of each of the leaf's values, until it returns false
@@ -1045,6 +1310,33 @@ fn sampled_repeats<S: Source>(sources: &[S], arrays: &[ArrayRef]) -> bool {
             sampled += 1;
             if sampled == DICTIONARY_SAMPLE {
                 return seen.len() * 4 <= sampled * 3;
+            }
+        }
+    }
+    sampled < SAMPLE_MIN || seen.len() * 4 <= sampled * 3
+}
+
+/// The same for a leaf under a dictionary: of the values its keys have, all of them, in the
+/// keys' order
+fn keyed_repeats<S: Source>(leaf: &Leaf, keyed: &Keyed, sources: &[S]) -> bool {
+    let mut seen = FxHashSet::default();
+    let mut sampled = 0;
+    for (b, (source, array)) in sources.iter().zip(&leaf.arrays).enumerate() {
+        let (lists, _) = keyed.lists(b, &leaf.route);
+        // (a value met again is in `seen` already)
+        let mut met = vec![false; array.len()];
+        for &key in &keyed.keys[b] {
+            let (from, to) = lists
+                .iter()
+                .fold((key, key + 1), |(from, to), list| items_of(list, from, to));
+            for i in (from..to).filter(|&i| array.is_valid(i)) {
+                if !std::mem::replace(&mut met[i], true) {
+                    seen.insert(source.value(i));
+                }
+                sampled += 1;
+                if sampled == DICTIONARY_SAMPLE {
+                    return seen.len() * 4 <= sampled * 3;
+                }
             }
         }
     }
@@ -1103,8 +1395,13 @@ fn encode(
         0 => node.def.len(),
         max => def.counts[max as usize] as usize,
     };
-    let all: usize = leaf.arrays.iter().map(|a| a.len() - a.null_count()).sum();
-    let hidden = count != all;
+    let hidden = match &leaf.keyed {
+        Some(k) => !k.whole || (0..k.keys.len()).any(|b| k.lists(b, &leaf.route).1),
+        None => {
+            let all = leaf.arrays.iter().map(|a| a.len() - a.null_count());
+            count != all.sum::<usize>()
+        }
+    };
     // What arrow-rs has rules of its own for: another meaning of the type (an extension
     // type's), NaNs and strings beyond 32 bits of offsets
     let for_arrow_rs = !matches!(descr.logical_type_ref(), None | Some(LogicalType::String))
@@ -1119,7 +1416,10 @@ fn encode(
     macro_rules! gather {
         ($sources:expr) => {{
             let sources: Vec<_> = $sources.collect();
-            let sampled = || sampled_repeats(&sources, &leaf.arrays);
+            let sampled = || match &leaf.keyed {
+                Some(keyed) => keyed_repeats(leaf, keyed, &sources),
+                None => sampled_repeats(&sources, &leaf.arrays),
+            };
             if for_arrow_rs {
                 let dictionary = known.unwrap_or_else(sampled);
                 return Ok(Encoded::ForArrowRs { dictionary });
@@ -1435,7 +1735,9 @@ fn only(field: &Field, route: &[usize]) -> FieldRef {
     Arc::new(field.clone().with_data_type(t))
 }
 
-fn only_array(array: &ArrayRef, route: &[usize]) -> Result<ArrayRef> {
+/// `array` cut down to the field on `route`, its dictionaries of structs or lists written
+/// out as their values
+pub(super) fn only_array(array: &ArrayRef, route: &[usize]) -> Result<ArrayRef> {
     fn list<O: OffsetSizeTrait>(
         array: &ArrayRef,
         item: &Field,
@@ -1444,20 +1746,37 @@ fn only_array(array: &ArrayRef, route: &[usize]) -> Result<ArrayRef> {
         let list = array.as_list::<O>();
         let (offsets, nulls) = (list.offsets().clone(), list.nulls().cloned());
         let items = only_array(list.values(), route)?;
-        let item = only(item, route);
+        let item = only(&plain_field(item), route);
         Ok(Arc::new(GenericListArray::try_new(
             item, offsets, items, nulls,
         )?))
     }
-    if route.is_empty() {
+    if is_keyed(array) {
+        let array = array.as_any_dictionary();
+        return Ok(take(
+            &only_array(array.values(), route)?,
+            array.keys(),
+            None,
+        )?);
+    }
+    if route.is_empty() && plain_type(array.data_type()) == *array.data_type() {
         return Ok(array.clone());
     }
     match array.data_type() {
         DataType::Struct(fields) => {
-            let column = only_array(array.as_struct().column(route[0]), &route[1..])?;
-            let fields = Fields::from(vec![only(&fields[route[0]], &route[1..])]);
+            let array = array.as_struct();
+            let cut: Vec<(usize, &[usize])> = match route {
+                [] => (0..fields.len()).map(|i| (i, route)).collect(),
+                [i, below @ ..] => vec![(*i, below)],
+            };
+            let of = |&(i, below): &(usize, _)| only(&plain_field(&fields[i]), below);
+            let fields: Fields = cut.iter().map(of).collect();
+            let columns = cut
+                .iter()
+                .map(|&(i, below)| only_array(array.column(i), below))
+                .collect::<Result<_>>()?;
             let nulls = array.nulls().cloned();
-            Ok(Arc::new(StructArray::try_new(fields, vec![column], nulls)?))
+            Ok(Arc::new(StructArray::try_new(fields, columns, nulls)?))
         }
         DataType::List(item) => list::<i32>(array, item, route),
         DataType::LargeList(item) => list::<i64>(array, item, route),
@@ -1708,6 +2027,152 @@ mod tests {
             .iter()
             .map(|s| s.unwrap_or("none"));
         Arc::new(StringArray::from_iter_values(filled))
+    }
+
+    /// `values` in a dictionary of a key for each of `n` rows, in no order, most of them
+    /// repeats; the last value is no key's
+    fn keyed(values: ArrayRef, n: usize) -> ArrayRef {
+        let last = values.len() - 1;
+        let key = |i: usize| (if i % 4 == 3 { i / 4 } else { i * i / 7 }) % last;
+        let keys = arrow_array::Int32Array::from_iter_values((0..n).map(|i| key(i) as i32));
+        Arc::new(arrow_array::DictionaryArray::new(keys, values))
+    }
+
+    /// Write `batches` with their dictionaries of structs, and with the values written out by
+    /// arrow-rs, and check that the files are the same; returns how many column chunks of the
+    /// first were arrow-rs's, None if its dictionaries are written out first
+    fn same_keyed(name: &str, batches: &[RecordBatch], options: &WriteOptions) -> Option<usize> {
+        let schema = batches[0].schema();
+        let plain = crate::write::plain_schema(&schema).expect("a dictionary of structs");
+        let written_out = |b: &RecordBatch| {
+            let columns = b.columns().iter().map(|c| only_array(c, &[]).unwrap());
+            RecordBatch::try_new(plain.clone(), columns.collect()).unwrap()
+        };
+        let whole: Vec<RecordBatch> = batches.iter().map(written_out).collect();
+        let write = |batches: &[RecordBatch], shared_levels: bool| {
+            let options = WriteOptions {
+                shared_levels,
+                ..options.clone()
+            };
+            let file = NamedTempFile::new().unwrap();
+            let schema = batches[0].schema();
+            write_batches(file.path(), schema, batches.to_vec(), &options).unwrap();
+            std::fs::read(file.path()).unwrap()
+        };
+        let want = write(&whole, false);
+        assert!(write(batches, true) == want, "{name}: another file");
+        assert!(write(batches, false) == want, "{name}: another file, plain");
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        let one = options.max_row_group_rows.is_none_or(|max| rows <= max);
+        (options.adaptive_dictionary && one && samples(&plain)).then(|| {
+            let props = properties(&plain, batches, options, false).unwrap();
+            let groups = row_groups(batches.to_vec(), rows.max(1));
+            let file = NamedTempFile::new().unwrap();
+            super::write(file.reopen().unwrap(), &plain, &groups, &props, true).unwrap()
+        })
+    }
+
+    #[test]
+    fn dictionaries_of_structs_are_their_values() {
+        let fields = |n: usize| {
+            let deep = in_struct(vec![("s", strings(3 * n, 40)), ("i", ints(3 * n))]);
+            let deep = in_lists::<i64>(in_lists::<i32>(deep));
+            let distinct = deep.len();
+            vec![
+                ("deep", deep),
+                ("ids", strings(distinct, distinct)),
+                ("s", strings(distinct, 9)),
+                ("i", ints(distinct)),
+                ("none", new_null_array(&DataType::Utf8, distinct)),
+            ]
+        };
+        let beside = |a: ArrayRef| batch(vec![("i", ints(a.len())), ("a", a)]);
+        for n in [30, 900, 9000] {
+            let of = |rows| keyed(in_struct(fields(n)), rows);
+            assert_eq!(same_keyed("rows", &[beside(of(4 * n))], &shared()), Some(0));
+            let lists = beside(in_lists::<i64>(of(6 * n)));
+            let rows = lists.num_rows();
+            let one = std::slice::from_ref(&lists);
+            assert_eq!(same_keyed("lists", one, &shared()), Some(0));
+            // (batches of dictionaries of their own, cut anywhere)
+            let parts = [
+                lists.slice(n / 2, rows - n / 2),
+                lists.slice(3, 0),
+                beside(in_lists::<i64>(keyed(in_struct(fields(n / 3 + 1)), 2 * n))),
+                lists.slice(0, n / 9),
+            ];
+            assert_eq!(same_keyed("slices", &parts, &shared()), Some(0));
+            let columns = unshared_columns(&lists.schema(), true).unwrap();
+            assert!(columns.is_empty(), "{columns:?}");
+            for options in [
+                WriteOptions {
+                    max_row_group_rows: Some(rows / 3 + 1),
+                    ..shared()
+                },
+                WriteOptions {
+                    adaptive_dictionary: false,
+                    spec_names: true,
+                    ..shared()
+                },
+            ] {
+                assert_eq!(same_keyed("written out", &parts, &options), None);
+            }
+        }
+    }
+
+    /// A struct of no nulls, each value a key's, has no hidden values to be sampled apart
+    #[test]
+    fn whole_dictionaries() {
+        for n in [100, 5000, 30_000] {
+            let columns = [
+                ("ids", strings(n, n)),
+                ("s", strings(n, 70)),
+                ("i", ints(n)),
+            ];
+            let fields = columns
+                .iter()
+                .map(|(n, a)| Field::new(*n, a.data_type().clone(), true));
+            let arrays = columns.iter().map(|(_, a)| a.clone()).collect();
+            let values: ArrayRef = Arc::new(StructArray::new(fields.collect(), arrays, None));
+            for every in [1, 2, 5] {
+                let keys = (0..n * every).map(|i| (i / every) as i32);
+                let keys = arrow_array::Int32Array::from_iter_values(keys);
+                let keyed = arrow_array::DictionaryArray::new(keys, values.clone());
+                let lists = in_lists::<i32>(Arc::new(keyed));
+                let batch = batch(vec![("a", lists)]);
+                let chunks = same_keyed("whole", std::slice::from_ref(&batch), &shared());
+                assert_eq!(chunks, Some(0), "{n} {every}");
+            }
+        }
+    }
+
+    /// What arrow-rs encodes under a dictionary is written out for it, by itself.
+    #[test]
+    fn dictionaries_with_columns_that_are_arrow_rs_s() {
+        let n = 40_000;
+        let long: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..n).map(|i| format!("{i:060}")),
+        ));
+        let values = || in_struct(vec![("long", long.clone()), ("i", ints(n))]);
+        let table = |a: ArrayRef| [batch(vec![("a", in_lists::<i32>(a))])];
+        let over_a_page = table(keyed(values(), 2 * n));
+        assert_eq!(same_keyed("over a page", &over_a_page, &shared()), Some(1));
+
+        let keys = arrow_array::Int64Array::from_iter(
+            (0..n).map(|i| (i % 9 != 5).then_some(i as i64 % 50)),
+        );
+        let nulls = arrow_array::DictionaryArray::new(keys, values());
+        let chunks = same_keyed("null keys", &table(Arc::new(nulls)), &shared());
+        assert_eq!(chunks, Some(2));
+
+        let inner = keyed(in_struct(vec![("s", strings(50, 20))]), 300);
+        let nested = keyed(in_struct(vec![("d", inner), ("i", ints(300))]), 2000);
+        assert_eq!(same_keyed("two", &table(nested), &shared()), Some(1));
+
+        // (of another type, and the whole table is written out: it is not sampled here)
+        let small = arrow_cast::cast(&ints(500), &DataType::Int32).unwrap();
+        let other = keyed(in_struct(vec![("x", small), ("i", ints(500))]), 4000);
+        assert_eq!(same_keyed("another type", &table(other), &shared()), None);
     }
 
     /// What a column of an encoded type holds can still make it arrow-rs's.

@@ -4,6 +4,7 @@ On tables made to probe the edges, on random tables of random schemas, and on ty
 values that are left to arrow-rs's own writers, alone and beside columns that are not.
 """
 
+import itertools
 import os
 import random
 
@@ -592,3 +593,52 @@ def test_readers_agree(tmp_path):
     assert pq.read_table(path).equals(table)
     assert pq_glue.read_parquet(path).equals(table)
     assert pl.read_parquet(path).equals(pl.DataFrame(table))
+
+
+@pytest.mark.parametrize("rows", [0, 1, 3000, 20_000])
+def test_structs_by_number(tmp_path, rows):
+    """A dictionary of structs is written as its values, whatever encodes it."""
+    rng = random.Random(rows)
+    values = [
+        {
+            "hash": f"h{i}",
+            "snaks": [
+                {
+                    "key": f"P{k}",
+                    "value": [
+                        {
+                            "property": rng.choice([f"P{k}", None]),
+                            "datavalue": rng.choice([None, {"n": i % 7, "x": i / 4}]),
+                        }
+                        for _ in range(rng.randint(0, 3))
+                    ],
+                }
+                for k in range(rng.randint(0, 3))
+            ],
+        }
+        for i in range(50)
+    ]
+    held = pa.array(values, REFS.value_type)
+    lengths = [rng.choice([0, 1, 1, 4]) for _ in range(rows)]
+    offsets = pa.array([0, *itertools.accumulate(lengths)], pa.int64())
+    keys = pa.array([rng.randrange(50) for _ in range(sum(lengths))], pa.int32())
+    by_number = pa.DictionaryArray.from_arrays(keys, held)
+    ids = pa.array([f"Q{i}" for i in range(rows)], S)
+
+    def table(items: pa.Array) -> pa.Table:
+        return pa.table(
+            {"id": ids, "refs": pa.LargeListArray.from_arrays(offsets, items)}
+        )
+
+    written_out = table(held.take(keys))
+
+    def check(name: str, **options) -> None:
+        ours, theirs = tmp_path / "ours.parquet", tmp_path / "theirs.parquet"
+        pq_glue.write_parquet(table(by_number), ours, **options)
+        pq_glue.write_parquet(written_out, theirs, **options)
+        assert ours.read_bytes() == theirs.read_bytes(), f"{name}: another file"
+
+    check("shared", shared_levels=True)
+    check("not shared")
+    check("one thread", engine="native")
+    check("row groups", shared_levels=True, row_group_size=700)
