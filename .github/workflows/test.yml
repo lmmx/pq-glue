@@ -27,6 +27,8 @@ jobs:
         run: cargo test
       - name: Tests (parallel)
         run: cargo test --features parallel
+      - name: Tests (read and write)
+        run: cargo test --features parallel,read,write
 
   get-python-versions:
     runs-on: ubuntu-latest

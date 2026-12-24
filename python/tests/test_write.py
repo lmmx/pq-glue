@@ -250,3 +250,23 @@ def test_engine_options_rejected(tmp_path):
         pq_glue.write_parquet(t, out, engine="duckdb")  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="max_workers"):
         pq_glue.write_parquet(t, out, max_workers=0)
+
+
+@pytest.mark.parametrize("engine", ["native", "parallel"])
+@pytest.mark.parametrize("cdc", [None, True], ids=["columns", "chunked"])
+def test_page_index_of_null_lists(tmp_path, cdc, engine):
+    """A page of nulls alone is marked null however many nulls its rows have.
+
+    parquet-rs before 60.2.0 compared a page's nulls with its rows: it left out the column
+    index of a list column whose rows each have several nulls, and marked a page holding
+    values as null when the two were as many (the Rust tests read the marks themselves).
+    """
+    t = pa.table({"xs": pa.array([[None, None]] * 8, pa.list_(pa.int64()))})
+    out, glued = tmp_path / "out.parquet", tmp_path / "glued.parquet"
+    pq_glue.write_parquet(t, out, engine=engine, content_defined_chunking=cdc)
+    pq_glue.concat([out, out], glued)
+    for path in out, glued:
+        md = pq.read_metadata(path)
+        assert all(
+            md.row_group(g).column(0).has_column_index for g in range(md.num_row_groups)
+        )
