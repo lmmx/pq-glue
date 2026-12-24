@@ -856,9 +856,8 @@ impl<O: OffsetSizeTrait> Source for Strings<'_, O> {
     #[inline]
     fn less(a: &[u8], b: &[u8]) -> bool {
         // Eight bytes at a time: most differ in their first few, with no call to memcmp
-        for (x, y) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
-            let word = |v: &[u8]| u64::from_be_bytes(v.try_into().unwrap());
-            let (x, y) = (word(x), word(y));
+        for (x, y) in a.as_chunks().0.iter().zip(b.as_chunks().0) {
+            let (x, y) = (u64::from_be_bytes(*x), u64::from_be_bytes(*y));
             if x != y {
                 return x < y;
             }
