@@ -402,7 +402,11 @@ def test_other_types_beside_shared_ones(check, tmp_path, name):
         assert all(c.startswith("a.list.element.x") for c in nested)
     path = tmp_path / "read.parquet"
     pq_glue.write_parquet(flat, path, shared_levels=True)
-    assert pq.read_table(path).to_pylist() == flat.to_pylist()
+    if name == "fixed list":  # (pyarrow before 26 reads no null ones, its own included)
+        read = pl.read_parquet(path).to_arrow()
+    else:
+        read = pq.read_table(path)
+    assert read.to_pylist() == flat.to_pylist()
 
 
 def test_unshared_columns():
