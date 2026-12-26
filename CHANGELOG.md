@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/lmmx/pq-glue/compare/v0.4.0...v0.5.0) - 2026-12-26
+
+### <!-- 1 -->Features
+
+- write_parquet writes a dictionary of structs or lists as its values ([#23](https://github.com/lmmx/pq-glue/pull/23))
+
 ## [0.4.0](https://github.com/lmmx/pq-glue/compare/v0.3.1...v0.4.0) - 2026-12-24
 
 ### <!-- 1 -->Features
