@@ -121,9 +121,7 @@ fn write_in_pool(
 ) -> Result<u64> {
     let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
     let keyed = plain_schema(&schema);
-    let shared = options.shared_levels
-        && options.content_defined_chunking.is_none()
-        && matches!(options.compression, Compression::ZSTD(_));
+    let shared = options.shared_levels && matches!(options.compression, Compression::ZSTD(_));
     // One row group's sample is taken as it is encoded (its values are hashed once)
     let one = rows <= options.max_row_group_rows.unwrap_or(ROW_GROUP_ROWS) as u64;
     let sample = shared
@@ -150,9 +148,7 @@ fn write_in_pool(
         batches,
         props.max_row_group_row_count().unwrap_or(usize::MAX),
     );
-    let result = if props.content_defined_chunking().is_some() && !row_groups.is_empty() {
-        write_glued(path, &schema, row_groups, props)
-    } else if shared {
+    let result = if shared {
         File::create(path)
             .map_err(Error::io(path))
             .and_then(|file| {
@@ -160,6 +156,8 @@ fn write_in_pool(
                     .map(|_| ())
                     .map_err(Error::parquet(path))
             })
+    } else if props.content_defined_chunking().is_some() && !row_groups.is_empty() {
+        write_glued(path, &schema, row_groups, props)
     } else {
         write_columns(path, &schema, row_groups, props)
     };

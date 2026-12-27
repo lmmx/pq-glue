@@ -47,8 +47,9 @@ use parquet::data_type::ByteArray;
 use parquet::errors::{ParquetError, Result};
 use parquet::file::metadata::{
     ColumnChunkMetaData, ColumnIndexBuilder, LevelHistogram, OffsetIndexBuilder, PageEncodingStats,
+    PageIndexPolicy, ParquetMetaDataReader,
 };
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{CdcOptions, WriterProperties};
 use parquet::file::statistics::{Statistics, ValueStatistics};
 use parquet::file::writer::{SerializedPageWriter, TrackedWrite};
 use parquet::schema::types::ColumnDescPtr;
@@ -193,9 +194,15 @@ pub(super) fn write(
                     }
                     Column::Other(route) => {
                         let props = props.clone();
-                        Chunk::ArrowRs(encode_by_arrow_rs(
-                            schema, &groups[g], &route, props, sample,
-                        )?)
+                        if props.content_defined_chunking().is_some() {
+                            Chunk::Cdc(encode_by_arrow_rs_cdc(
+                                schema, &groups[g], &route, props, sample,
+                            )?)
+                        } else {
+                            Chunk::ArrowRs(encode_by_arrow_rs(
+                                schema, &groups[g], &route, props, sample,
+                            )?)
+                        }
                     }
                 };
                 Ok((g, chunk))
@@ -207,6 +214,12 @@ pub(super) fn write(
             while let Some((_, chunk)) = chunks.next_if(|(of, _)| *of == g) {
                 match chunk {
                     Chunk::Shared(bytes, close) => group.append_column(&bytes, *close)?,
+                    Chunk::Cdc(chunks) => {
+                        by_arrow_rs += chunks.len();
+                        for (bytes, close) in chunks {
+                            group.append_column(&bytes, *close)?;
+                        }
+                    }
                     Chunk::ArrowRs(chunks) => {
                         by_arrow_rs += chunks.len();
                         for chunk in chunks {
@@ -225,7 +238,55 @@ pub(super) fn write(
 /// An encoded column chunk, or those of all the leaf columns of a type not encoded here
 enum Chunk {
     Shared(Bytes, Box<ColumnCloseResult>),
+    Cdc(Vec<(Bytes, Box<ColumnCloseResult>)>),
     ArrowRs(Vec<ArrowColumnChunk>),
+}
+
+/// Conservative upper bound on the bytes `parquet::column::chunker::ContentDefinedChunker`
+/// feeds into its rolling hash for `leaf`. If strictly below `cdc.min_chunk_size`, CDC is
+/// mathematically guaranteed to emit zero page splits for this row group.
+fn cdc_can_split(leaf: &Leaf, descr: &ColumnDescPtr, cdc: &CdcOptions) -> bool {
+    let entries = leaf.node.def.len();
+    let max_def = leaf.node.present + leaf.nullable as u8;
+    let level_bytes = (max_def > 0) as usize * 2 * entries
+        + (leaf.node.rep.max > 0) as usize * 2 * entries;
+    if level_bytes >= cdc.min_chunk_size {
+        return true;
+    }
+    let val_bytes = leaf.arrays.iter().try_fold(0usize, |acc, a| {
+        let add = match a.data_type() {
+            DataType::Null => 0,
+            DataType::Int64 | DataType::Float64 => match descr.physical_type() {
+                Type::INT64 | Type::DOUBLE => (a.len() - a.null_count()).saturating_mul(8),
+                _ => return None,
+            },
+            DataType::Utf8 => {
+                let s = a.as_string::<i32>();
+                let offs = s.value_offsets();
+                let n = s.len();
+                if n == 0 {
+                    0
+                } else {
+                    (offs[n] - offs[0]).max(0) as usize
+                }
+            }
+            DataType::LargeUtf8 => {
+                let s = a.as_string::<i64>();
+                let offs = s.value_offsets();
+                let n = s.len();
+                if n == 0 {
+                    0
+                } else {
+                    (offs[n] - offs[0]).max(0) as usize
+                }
+            }
+            _ => return None,
+        };
+        Some(acc.saturating_add(add))
+    });
+    val_bytes
+        .map(|vb| level_bytes.saturating_add(vb) >= cdc.min_chunk_size)
+        .unwrap_or(true)
 }
 
 /// A leaf column's chunk, encoded here if it can be
@@ -239,6 +300,13 @@ fn one_leaf(
 ) -> Result<Chunk> {
     let path = descr.path();
     let mut props = props.clone();
+    let cdc = props.content_defined_chunking().cloned();
+    if let Some(ref cdc_opts) = cdc {
+        if cdc_can_split(leaf, descr, cdc_opts) {
+            return encode_by_arrow_rs_cdc(schema, batches, &leaf.route, props, sample)
+                .map(Chunk::Cdc);
+        }
+    }
     if props.encoding(path).is_none() {
         let known = (!sample).then(|| props.dictionary_enabled(path));
         let dictionary = match encode(leaf, descr, props.compression(path), known)? {
@@ -250,7 +318,11 @@ fn one_leaf(
             .set_column_dictionary_enabled(path.clone(), dictionary)
             .build();
     }
-    encode_by_arrow_rs(schema, batches, &leaf.route, props, false).map(Chunk::ArrowRs)
+    if cdc.is_some() {
+        encode_by_arrow_rs_cdc(schema, batches, &leaf.route, props, false).map(Chunk::Cdc)
+    } else {
+        encode_by_arrow_rs(schema, batches, &leaf.route, props, false).map(Chunk::ArrowRs)
+    }
 }
 
 // ---------------------------------------------------------------------------- levels
@@ -1719,6 +1791,61 @@ fn encode_by_arrow_rs(
     writers.into_iter().map(|w| w.close()).collect()
 }
 
+/// Encode the leaf columns under `route` via `ArrowWriter` with CDC enabled, returning
+/// each column chunk's raw Parquet bytes and `ColumnCloseResult` (with exact column and
+/// offset page indexes) for splicing into the row group.
+fn encode_by_arrow_rs_cdc(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+    route: &[usize],
+    mut props: WriterProperties,
+    sample: bool,
+) -> Result<Vec<(Bytes, Box<ColumnCloseResult>)>> {
+    let cut = cut_schema(schema, route);
+    let columns: Vec<ArrayRef> = batches
+        .iter()
+        .map(|b| only_array(b.column(route[0]), &route[1..]))
+        .collect::<Result<_>>()?;
+    if sample {
+        let batches: Vec<&[ArrayRef]> = columns.iter().map(std::slice::from_ref).collect();
+        for path in super::unrepeated_leaves(&cut, props.coerce_types(), &batches) {
+            let builder = props.into_builder();
+            props = builder.set_column_dictionary_enabled(path, false).build();
+        }
+    }
+    let cut_props = props
+        .into_builder()
+        .set_sorting_columns(None)
+        .set_max_row_group_row_count(Some(usize::MAX))
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), cut.clone(), Some(cut_props))?;
+    for col in columns {
+        let rb = RecordBatch::try_new(cut.clone(), vec![col])?;
+        writer.write(&rb)?;
+    }
+    let buf = Bytes::from(writer.into_inner()?);
+    let meta = ParquetMetaDataReader::new()
+        .with_page_index_policy(PageIndexPolicy::Required)
+        .parse_and_finish(&buf)?;
+    let rg = meta.row_group(0);
+    let rg_pi = meta.page_index_for_row_group(0);
+    let mut out = Vec::with_capacity(rg.num_columns());
+    for (i, col_meta) in rg.columns().iter().enumerate() {
+        let col_idx = rg_pi.column_index(i).cloned();
+        let off_idx = rg_pi.offset_index(i).cloned();
+        let close = ColumnCloseResult {
+            bytes_written: col_meta.compressed_size() as u64,
+            rows_written: rg.num_rows() as u64,
+            metadata: col_meta.clone(),
+            bloom_filter: None,
+            column_index: col_idx,
+            offset_index: off_idx,
+        };
+        out.push((buf.clone(), Box::new(close)));
+    }
+    Ok(out)
+}
+
 fn cut_schema(schema: &SchemaRef, route: &[usize]) -> SchemaRef {
     Arc::new(Schema::new(vec![only(schema.field(route[0]), &route[1..])]))
 }
@@ -2310,10 +2437,6 @@ mod tests {
                 compression: Compression::UNCOMPRESSED,
                 ..shared()
             },
-            WriteOptions {
-                content_defined_chunking: Some(Default::default()),
-                ..shared()
-            },
         ] {
             let write = |options: &WriteOptions| {
                 let file = NamedTempFile::new().unwrap();
@@ -2326,6 +2449,147 @@ mod tests {
             };
             assert!(write(&options) == write(&off), "{options:?}");
         }
+    }
+
+    /// With CDC enabled, leaves strictly below `min_chunk_size` encode on the shared path
+    /// while leaves that may split fall back to `ArrowWriter` with CDC; both match
+    /// `ArrowWriter` byte-for-byte.
+    #[test]
+    fn cdc_with_shared_levels() {
+        let arrow_bytes = |batches: &[RecordBatch], options: &WriteOptions| -> Vec<u8> {
+            let schema = batches[0].schema();
+            let props = properties(&schema, batches, options, true).unwrap();
+            let mut buf = Vec::new();
+            let mut w = ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
+            for b in batches {
+                w.write(b).unwrap();
+            }
+            w.close().unwrap();
+            buf
+        };
+        let shared_bytes = |batches: &[RecordBatch], options: &WriteOptions| -> (Vec<u8>, usize) {
+            let schema = batches[0].schema();
+            let max_rows = options.max_row_group_rows.unwrap_or(usize::MAX);
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            let sample = options.adaptive_dictionary && rows <= max_rows && samples(&schema);
+            let props = properties(&schema, batches, options, !sample).unwrap();
+            let groups = row_groups(batches.to_vec(), max_rows);
+            let file = NamedTempFile::new().unwrap();
+            let by_arrow = super::write(file.reopen().unwrap(), &schema, &groups, &props, sample)
+                .unwrap();
+            (std::fs::read(file.path()).unwrap(), by_arrow)
+        };
+
+        let table = batch(vec![
+            ("small", strings(900, 50)),
+            ("big", strings(900, 900)),
+        ]);
+        // 1. Default CDC (min 256 KiB): both leaves encoded via shared path
+        let def_cdc = WriteOptions {
+            content_defined_chunking: Some(CdcOptions::default()),
+            ..shared()
+        };
+        let (got, by_arrow) = shared_bytes(&[table.clone()], &def_cdc);
+        assert_eq!(by_arrow, 0, "default CDC small batch should stay shared");
+        assert!(got == arrow_bytes(&[table.clone()], &def_cdc), "default CDC unsplit mismatch");
+
+        // 2. Tiny CDC (min 256 B): forces multi-page CDC split fallback
+        let tiny_cdc = WriteOptions {
+            content_defined_chunking: Some(CdcOptions {
+                min_chunk_size: 256,
+                max_chunk_size: 1024,
+                norm_level: 0,
+            }),
+            ..shared()
+        };
+        let assert_same_parquet = |label: &str, got: &[u8], want: &[u8]| {
+            let mg = ParquetMetaDataReader::new()
+                .with_page_index_policy(PageIndexPolicy::Required)
+                .parse_and_finish(&Bytes::from(got.to_vec()))
+                .unwrap();
+            let mw = ParquetMetaDataReader::new()
+                .with_page_index_policy(PageIndexPolicy::Required)
+                .parse_and_finish(&Bytes::from(want.to_vec()))
+                .unwrap();
+            assert_eq!(mg.file_metadata().num_rows(), mw.file_metadata().num_rows(), "{label}: num_rows");
+            assert_eq!(mg.file_metadata().schema_descr(), mw.file_metadata().schema_descr(), "{label}: schema");
+            assert_eq!(mg.num_row_groups(), mw.num_row_groups(), "{label}: row_groups");
+            for r in 0..mg.num_row_groups() {
+                let (rg, rw) = (mg.row_group(r), mw.row_group(r));
+                assert_eq!(rg.num_rows(), rw.num_rows(), "{label}: rg {r} rows");
+                assert_eq!(rg.num_columns(), rw.num_columns(), "{label}: rg {r} cols");
+                let (pig, piw) = (mg.page_index_for_row_group(r), mw.page_index_for_row_group(r));
+                for c in 0..rg.num_columns() {
+                    let (cg, cw) = (rg.column(c), rw.column(c));
+                    assert_eq!(cg.compressed_size(), cw.compressed_size(), "{label}: r{r}c{c} comp");
+                    assert_eq!(cg.uncompressed_size(), cw.uncompressed_size(), "{label}: r{r}c{c} uncomp");
+                    assert_eq!(cg.data_page_offset(), cw.data_page_offset(), "{label}: r{r}c{c} data_off");
+                    assert_eq!(cg.dictionary_page_offset(), cw.dictionary_page_offset(), "{label}: r{r}c{c} dict_off");
+                    assert_eq!(cg.statistics(), cw.statistics(), "{label}: r{r}c{c} stats");
+                    assert_eq!(cg.encodings_mask(), cw.encodings_mask(), "{label}: r{r}c{c} enc_mask");
+                    assert_eq!(cg.definition_level_histogram(), cw.definition_level_histogram(), "{label}: r{r}c{c} def_hist");
+                    assert_eq!(cg.repetition_level_histogram(), cw.repetition_level_histogram(), "{label}: r{r}c{c} rep_hist");
+                    assert_eq!(cg.unencoded_byte_array_data_bytes(), cw.unencoded_byte_array_data_bytes(), "{label}: r{r}c{c} unenc_bytes");
+                    assert_eq!(pig.column_index(c), piw.column_index(c), "{label}: r{r}c{c} col_idx");
+                    assert_eq!(pig.offset_index(c), piw.offset_index(c), "{label}: r{r}c{c} off_idx");
+                    // Exact raw column chunk bytes identical too
+                    let sg = cg.dictionary_page_offset().unwrap_or(cg.data_page_offset()) as usize;
+                    let sw = cw.dictionary_page_offset().unwrap_or(cw.data_page_offset()) as usize;
+                    let n = cg.compressed_size() as usize;
+                    assert!(got[sg..sg + n] == want[sw..sw + n], "{label}: r{r}c{c} raw bytes");
+                }
+            }
+        };
+
+        let (got, by_arrow) = shared_bytes(&[table.clone()], &tiny_cdc);
+        let want = arrow_bytes(&[table], &tiny_cdc);
+        assert_eq!(by_arrow, 2, "tiny CDC should fall back for both leaves");
+        assert_same_parquet("tiny CDC split", &got, &want);
+
+        // 3. Nested hybrid List<Struct<small: Utf8, big: Utf8>>: one shared, one CDC fallback
+        let small_vals: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..400).map(|i| format!("s{}", i % 10)),
+        ));
+        let big_vals: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..400).map(|i| format!("{:032x}", i)),
+        ));
+        let st_fields = Fields::from(vec![
+            Field::new("small", DataType::Utf8, true),
+            Field::new("big", DataType::Utf8, true),
+        ]);
+        let st_arr: ArrayRef = Arc::new(StructArray::new(st_fields.clone(), vec![small_vals, big_vals], None));
+        let offsets = arrow_buffer::OffsetBuffer::from_lengths((0..100).map(|_| 4usize));
+        let item_field = Arc::new(Field::new("item", DataType::Struct(st_fields), true));
+        let list_arr: ArrayRef =
+            Arc::new(arrow_array::ListArray::new(item_field, offsets, st_arr, None));
+        let nested = batch(vec![("items", list_arr)]);
+        let hybrid_cdc = WriteOptions {
+            content_defined_chunking: Some(CdcOptions {
+                min_chunk_size: 6000,
+                max_chunk_size: 12000,
+                norm_level: 0,
+            }),
+            ..shared()
+        };
+        let (got, by_arrow) = shared_bytes(&[nested.clone()], &hybrid_cdc);
+        assert_eq!(by_arrow, 1, "nested hybrid should share small and fallback big");
+        assert_same_parquet("nested hybrid CDC", &got, &arrow_bytes(&[nested.clone()], &hybrid_cdc));
+
+        // 4. Multi-row-group nested hybrid: matches write_glued (fresh CDC chunker per row group)
+        let multi_cdc = WriteOptions {
+            max_row_group_rows: Some(40),
+            ..hybrid_cdc
+        };
+        let (got, by_arrow) = shared_bytes(&[nested.clone()], &multi_cdc);
+        assert!(by_arrow > 0 && by_arrow < 6, "multi-rg hybrid expected mix: {by_arrow}");
+        let off = WriteOptions {
+            shared_levels: false,
+            ..multi_cdc
+        };
+        let ref_file = NamedTempFile::new().unwrap();
+        write_batches(ref_file.path(), nested.schema(), vec![nested], &off).unwrap();
+        let want = std::fs::read(ref_file.path()).unwrap();
+        assert_same_parquet("multi-rg nested hybrid CDC", &got, &want);
     }
 
     #[test]
