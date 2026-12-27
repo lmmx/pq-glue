@@ -25,6 +25,7 @@ use parquet::file::metadata::SortingColumn;
 use parquet::file::properties::{CdcOptions, WriterProperties};
 use rayon::prelude::*;
 
+mod chunker;
 mod shared;
 
 use crate::concat::{Footer, Glue};
@@ -70,7 +71,9 @@ pub struct WriteOptions {
     /// claims, 93 leaf columns, in about a third). It encodes columns of strings, 64-bit
     /// integers and floats under lists and structs, and leaves any others, each by itself,
     /// to arrow-rs's column writers ([`unshared_columns`] names them). Without effect where
-    /// `compression` is not zstd, or with `content_defined_chunking`.
+    /// `compression` is not zstd. With `content_defined_chunking`, which hashes the levels of
+    /// every leaf column to find its pages, columns that are all null under one list or struct
+    /// share their pages too.
     pub shared_levels: bool,
 }
 
@@ -121,12 +124,12 @@ fn write_in_pool(
 ) -> Result<u64> {
     let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
     let keyed = plain_schema(&schema);
-    let shared = options.shared_levels
-        && options.content_defined_chunking.is_none()
-        && matches!(options.compression, Compression::ZSTD(_));
+    let chunked = options.content_defined_chunking.is_some();
+    let shared = options.shared_levels && matches!(options.compression, Compression::ZSTD(_));
     // One row group's sample is taken as it is encoded (its values are hashed once)
     let one = rows <= options.max_row_group_rows.unwrap_or(ROW_GROUP_ROWS) as u64;
     let sample = shared
+        && !chunked
         && options.adaptive_dictionary
         && one
         && shared::samples(keyed.as_ref().unwrap_or(&schema));
@@ -151,7 +154,7 @@ fn write_in_pool(
         props.max_row_group_row_count().unwrap_or(usize::MAX),
     );
     let result = if props.content_defined_chunking().is_some() && !row_groups.is_empty() {
-        write_glued(path, &schema, row_groups, props)
+        write_glued(path, &schema, row_groups, props, shared)
     } else if shared {
         File::create(path)
             .map_err(Error::io(path))
@@ -367,9 +370,22 @@ fn unrepeated_leaves(
         .filter(|&i| {
             let mut seen = rustc_hash::FxHashSet::default();
             let mut sampled = 0;
+            // The last array read, and its values. Slices of one table have the same arrays
+            // under its lists, whose values need no second look.
+            let mut last: Option<(&ArrayRef, usize)> = None;
             for batch_leaves in &leaves {
-                if !sample(&batch_leaves[i], &mut seen, &mut sampled) {
-                    return false;
+                let array = &batch_leaves[i];
+                match &last {
+                    Some((same, values)) if same.to_data().ptr_eq(&array.to_data()) => {
+                        sampled = (sampled + values).min(DICTIONARY_SAMPLE);
+                    }
+                    _ => {
+                        let before = sampled;
+                        if !sample(array, &mut seen, &mut sampled) {
+                            return false;
+                        }
+                        last = Some((array, sampled - before));
+                    }
                 }
                 if sampled >= DICTIONARY_SAMPLE {
                     break;
@@ -411,33 +427,28 @@ fn sample(array: &ArrayRef, seen: &mut rustc_hash::FxHashSet<u64>, sampled: &mut
         *sampled < DICTIONARY_SAMPLE
     };
     macro_rules! each {
-        ($iter:expr, $bytes:expr) => {{
-            for v in $iter.flatten() {
-                let bytes = $bytes(v);
-                if !take(AsRef::<[u8]>::as_ref(&bytes)) {
-                    break;
-                }
-            }
+        ($array:expr, $bytes:expr) => {{
+            let values = $array;
+            let mut take = |i: usize| take(AsRef::<[u8]>::as_ref(&$bytes(values.value(i))));
+            // (`all` stops at the first false)
+            match values.nulls() {
+                Some(nulls) => nulls.valid_indices().all(&mut take),
+                None => (0..values.len()).all(&mut take),
+            };
         }};
     }
     match array.data_type() {
-        DataType::Utf8 => each!(array.as_string::<i32>().iter(), str::as_bytes),
-        DataType::LargeUtf8 => each!(array.as_string::<i64>().iter(), str::as_bytes),
-        DataType::Utf8View => each!(array.as_string_view().iter(), str::as_bytes),
-        DataType::Binary => each!(array.as_binary::<i32>().iter(), |b| b),
-        DataType::LargeBinary => each!(array.as_binary::<i64>().iter(), |b| b),
-        DataType::Int32 => each!(array.as_primitive::<Int32Type>().iter(), |v: i32| v
-            .to_le_bytes()),
-        DataType::Int64 => each!(array.as_primitive::<Int64Type>().iter(), |v: i64| v
-            .to_le_bytes()),
-        DataType::UInt32 => each!(array.as_primitive::<UInt32Type>().iter(), |v: u32| v
-            .to_le_bytes()),
-        DataType::UInt64 => each!(array.as_primitive::<UInt64Type>().iter(), |v: u64| v
-            .to_le_bytes()),
-        DataType::Float32 => each!(array.as_primitive::<Float32Type>().iter(), |v: f32| v
-            .to_le_bytes()),
-        DataType::Float64 => each!(array.as_primitive::<Float64Type>().iter(), |v: f64| v
-            .to_le_bytes()),
+        DataType::Utf8 => each!(array.as_string::<i32>(), str::as_bytes),
+        DataType::LargeUtf8 => each!(array.as_string::<i64>(), str::as_bytes),
+        DataType::Utf8View => each!(array.as_string_view(), str::as_bytes),
+        DataType::Binary => each!(array.as_binary::<i32>(), |b| b),
+        DataType::LargeBinary => each!(array.as_binary::<i64>(), |b| b),
+        DataType::Int32 => each!(array.as_primitive::<Int32Type>(), i32::to_le_bytes),
+        DataType::Int64 => each!(array.as_primitive::<Int64Type>(), i64::to_le_bytes),
+        DataType::UInt32 => each!(array.as_primitive::<UInt32Type>(), u32::to_le_bytes),
+        DataType::UInt64 => each!(array.as_primitive::<UInt64Type>(), u64::to_le_bytes),
+        DataType::Float32 => each!(array.as_primitive::<Float32Type>(), f32::to_le_bytes),
+        DataType::Float64 => each!(array.as_primitive::<Float64Type>(), f64::to_le_bytes),
         _ => return false,
     }
     true
@@ -555,12 +566,14 @@ fn write_columns(
 /// group, its chunking started afresh), then glued in row group order, so at most that
 /// many row groups' encoded bytes are held at once. The footer declares what each row
 /// group's writer did: parquet-rs's `created_by`, the format version and the sorting
-/// columns of `props`.
+/// columns of `props`. With `shared`, [`shared::write`] encodes each row group that is of one
+/// record batch.
 fn write_glued(
     path: &Path,
     schema: &SchemaRef,
     row_groups: Vec<Vec<RecordBatch>>,
     props: WriterProperties,
+    shared: bool,
 ) -> Result<()> {
     let footer = Footer {
         created_by: Some(props.created_by().to_string()),
@@ -574,6 +587,11 @@ fn write_glued(
         .build();
     let encode = |i: usize, batches: &[RecordBatch]| -> Result<Input<Bytes>> {
         let name = PathBuf::from(format!("{} (row group {i})", path.display()));
+        if shared && batches.len() == 1 {
+            let (bytes, _) = shared::write(Vec::new(), schema, &[batches.to_vec()], &props, false)
+                .map_err(Error::parquet(&name))?;
+            return Input::new(name, Bytes::from(bytes));
+        }
         let mut writer = ArrowWriter::try_new(Vec::new(), schema.clone(), Some(props.clone()))
             .map_err(Error::parquet(&name))?;
         for batch in batches {

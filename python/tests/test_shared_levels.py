@@ -21,12 +21,29 @@ L = pa.large_list
 RANDOM = int(os.environ.get("PQ_GLUE_RANDOM", "150"))
 SEED = int(os.environ.get("PQ_GLUE_SEED", "0"))
 
+# Content-defined chunks of about 100 bytes, and of some thousands
+CHUNKS = [
+    {"min_chunk_size": 40, "max_chunk_size": 400},
+    {"min_chunk_size": 1_000, "max_chunk_size": 9_000, "norm_level": 1},
+]
+
 
 @pytest.fixture
 def check(tmp_path):
-    """Write a table with the levels shared and not, and compare the files."""
+    """Write a table with the levels shared and not, and compare the files.
+
+    With content-defined chunking too, of chunks small enough to be many, unless the
+    options say how.
+    """
 
     def check(name: str, table: pa.Table, **options) -> None:
+        same(name, table, **options)
+        if "content_defined_chunking" not in options:
+            for sizes in CHUNKS:
+                chunks = {"content_defined_chunking": sizes}
+                same(f"{name}, chunks {sizes}", table, **options, **chunks)
+
+    def same(name: str, table: pa.Table, **options) -> None:
         ours, theirs = tmp_path / "ours.parquet", tmp_path / "theirs.parquet"
         assert pq_glue.write_parquet(table, ours, shared_levels=True, **options) == len(
             table

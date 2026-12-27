@@ -100,7 +100,7 @@ def write_parquet(
         columns share their lists and structs. It is for columns of strings, 64-bit
         integers and floats; any others are encoded as without it, each by itself
         (`unshared_columns` names them). Without effect with a `compression` other than
-        "zstd", or with `content_defined_chunking`. "pyarrow" rejects True.
+        "zstd". "pyarrow" rejects True.
 
     Returns
     -------

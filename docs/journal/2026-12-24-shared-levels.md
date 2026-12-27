@@ -23,8 +23,9 @@ Every figure here is local, from a shared 4-CPU container. The encoder follows t
 - `write::unshared_columns(schema)` (Python: `unshared_columns`) names the leaf columns of
   other types, so a caller that counts on the option can check its schema. Falling back is
   otherwise silent, as the file is right either way.
-- The option has no effect with a compression other than zstd, or with content-defined chunking.
-  The "pyarrow" engine rejects it.
+- The option has no effect with a compression other than zstd. The "pyarrow" engine rejects it.
+- **With content-defined chunking** it encodes chunks of many pages
+  (docs/journal/2026-12-24-shared-pages.md).
 - It is about 1,270 lines of code, comments apart, and 400 of Rust tests. No crate is new to
   Cargo.lock: `zstd` and `arrow-buffer` were there through `parquet`.
 
@@ -100,5 +101,5 @@ then valid, but may not be the same as with the option off.
 
 ## Missing
 
-- Columns of more than one page, booleans, 32-bit integers and timestamps are arrow-rs's.
+- Columns of more than one page (without content-defined chunking), booleans, 32-bit integers and timestamps are arrow-rs's.
 - Not measured: tables other than Wikidata's claims. A flat table has few levels to share.
