@@ -3,6 +3,8 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use parquet::bloom_filter::Sbbf;
+use parquet::column::writer::ColumnCloseResult;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::reader::ChunkReader;
 
@@ -24,6 +26,23 @@ impl<R: ChunkReader> Input<R> {
             file,
             metadata,
         })
+    }
+
+    /// Column `c` of row group `r`, to be appended to another file as it is encoded
+    pub fn chunk(&self, r: usize, c: usize) -> ColumnCloseResult {
+        let group = self.metadata.row_group(r);
+        let column = group.column(c);
+        let page_index = self.metadata.page_index();
+        ColumnCloseResult {
+            bytes_written: column.compressed_size() as _,
+            rows_written: group.num_rows() as _,
+            metadata: column.clone(),
+            bloom_filter: Sbbf::read_from_column_chunk(column, &self.file)
+                .ok()
+                .flatten(),
+            column_index: page_index.and_then(|pi| pi.column_index(r, c)).cloned(),
+            offset_index: page_index.and_then(|pi| pi.offset_index(r, c)).cloned(),
+        }
     }
 }
 

@@ -7,8 +7,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use parquet::basic::{ColumnOrder, SortOrder};
-use parquet::bloom_filter::Sbbf;
-use parquet::column::writer::ColumnCloseResult;
 use parquet::file::metadata::SortingColumn;
 use parquet::file::properties::{WriterProperties, WriterVersion};
 use parquet::file::reader::ChunkReader;
@@ -160,23 +158,13 @@ impl Glue {
     /// orders and key-value metadata (see [`check_same`](crate::input::check_same)).
     pub fn append<R: ChunkReader>(&mut self, input: &Input<R>) -> Result<()> {
         let output = &self.output;
-        let page_index = input.metadata.page_index();
         for (r, rg) in input.metadata.row_groups().iter().enumerate() {
             let mut rg_out = self
                 .writer
                 .next_row_group()
                 .map_err(Error::parquet(output))?;
-            for (c, column) in rg.columns().iter().enumerate() {
-                let chunk = ColumnCloseResult {
-                    bytes_written: column.compressed_size() as _,
-                    rows_written: rg.num_rows() as _,
-                    metadata: column.clone(),
-                    bloom_filter: Sbbf::read_from_column_chunk(column, &input.file)
-                        .ok()
-                        .flatten(),
-                    column_index: page_index.and_then(|pi| pi.column_index(r, c)).cloned(),
-                    offset_index: page_index.and_then(|pi| pi.offset_index(r, c)).cloned(),
-                };
+            for c in 0..rg.num_columns() {
+                let chunk = input.chunk(r, c);
                 rg_out
                     .append_column(&input.file, chunk)
                     .map_err(Error::parquet(&input.path))?;

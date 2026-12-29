@@ -10,12 +10,16 @@
 //! - the values hashed to decide whether a column takes a dictionary are the dictionary;
 //! - a page's min and max come from its dictionary's entries, each compared once.
 //!
+//! With content-defined chunking a column has the pages its own values and levels say
+//! ([`super::chunker`]). Columns with no values under one list or struct have the same levels
+//! and so the same pages, which are found, encoded and compressed once.
+//!
 //! Only the plain case is encoded here: strings, 64-bit integers and floats, and nulls,
-//! under structs and lists, in one data page to a column (under arrow-rs's limit of 1 MiB),
-//! with a dictionary under its limit of 1 MiB or none. Whatever else there is goes to
+//! under structs and lists, in one data page to a column or those of content-defined chunking
+//! (each under arrow-rs's limit of 1 MiB), with a dictionary under its limit of 1 MiB or none. Whatever else there is goes to
 //! arrow-rs's own column writers ([`encode_by_arrow_rs`]) by itself, the columns beside it
-//! still encoded here: a column of another type (with all that is under it), one of more than a
-//! page, one with an encoding of its own or a NaN. So arrow-rs keeps the rules on where a
+//! still encoded here: a column of another type (with all that is under it), one with a page over
+//! the limit, one with an encoding of its own or a NaN. So arrow-rs keeps the rules on where a
 //! page ends and on every type not named above.
 //!
 //! A dictionary of structs or lists ([`super::plain_schema`]) is walked by its keys: a value
@@ -27,8 +31,11 @@
 //! 60.2.0 did (it moved the dictionary page to the front of a chunk's encoding statistics):
 //! the files written here are as valid with it, and the test says where they differ.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::fs::File;
+use std::io::Write;
+use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use arrow_array::cast::AsArray;
@@ -40,7 +47,9 @@ use arrow_select::take::take;
 use bytes::Bytes;
 use parquet::arrow::arrow_writer::{compute_leaves, ArrowColumnChunk};
 use parquet::arrow::{ArrowSchemaConverter, ArrowWriter};
-use parquet::basic::{Compression, Encoding, EncodingMask, LogicalType, PageType, Type};
+use parquet::basic::{
+    BoundaryOrder, Compression, Encoding, EncodingMask, LogicalType, PageType, Type,
+};
 use parquet::column::page::{CompressedPage, Page, PageWriter};
 use parquet::column::writer::ColumnCloseResult;
 use parquet::data_type::ByteArray;
@@ -48,14 +57,16 @@ use parquet::errors::{ParquetError, Result};
 use parquet::file::metadata::{
     ColumnChunkMetaData, ColumnIndexBuilder, LevelHistogram, OffsetIndexBuilder, PageEncodingStats,
 };
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{CdcOptions, WriterProperties};
 use parquet::file::statistics::{Statistics, ValueStatistics};
 use parquet::file::writer::{SerializedPageWriter, TrackedWrite};
 use parquet::schema::types::ColumnDescPtr;
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 
+use super::chunker::Chunker;
 use super::{plain_field, plain_type, DICTIONARY_SAMPLE, SAMPLE_MIN};
+use crate::input::Input;
 
 /// arrow-rs's limits on a data page's and a dictionary page's bytes, and the length its
 /// statistics' strings are cut to
@@ -115,19 +126,26 @@ fn is_leaf(t: &DataType) -> bool {
 }
 
 /// Write `row_groups` to `file`: what that [`super::write_columns`] writes, `props`
-/// compressing with zstd. `schema` is the file's, and a nested column it has may be a
-/// dictionary's in the batches. With `sample` (for one row group), `props` do not say which leaf
+/// compressing with zstd, or `ArrowWriter` with content-defined chunking (for one row group,
+/// of one record batch: arrow-rs's chunker starts each batch afresh, and goes on from one row
+/// group to the next). `schema` is the file's, and a nested column it has may be a dictionary's
+/// in the batches. With `sample` (for one row group), `props` do not say which leaf
 /// columns take no dictionary, and that is decided here.
 ///
 /// As there, up to a row group per thread is encoded at a time, each column a task. Returns
-/// how many column chunks were arrow-rs's to encode.
-pub(super) fn write(
-    file: File,
+/// `file`, and how many column chunks were arrow-rs's to encode.
+pub(super) fn write<W: Write + Send>(
+    file: W,
     schema: &SchemaRef,
     row_groups: &[Vec<RecordBatch>],
     props: &WriterProperties,
     sample: bool,
-) -> Result<usize> {
+) -> Result<(W, usize)> {
+    debug_assert!(
+        props.content_defined_chunking().is_none()
+            || row_groups.is_empty()
+            || (!sample && matches!(row_groups, [batches] if batches.len() == 1))
+    );
     let mut by_arrow_rs = 0;
     let file = ArrowWriter::try_new(file, schema.clone(), Some(props.clone()))?;
     let (mut file, _) = file.into_serialized_writer()?;
@@ -193,9 +211,7 @@ pub(super) fn write(
                     }
                     Column::Other(route) => {
                         let props = props.clone();
-                        Chunk::ArrowRs(encode_by_arrow_rs(
-                            schema, &groups[g], &route, props, sample,
-                        )?)
+                        encode_by_arrow_rs(schema, &groups[g], &route, props, sample)?
                     }
                 };
                 Ok((g, chunk))
@@ -213,19 +229,26 @@ pub(super) fn write(
                             chunk.append_to_row_group(&mut group)?;
                         }
                     }
+                    Chunk::ArrowRsFile(bytes, columns) => {
+                        by_arrow_rs += columns.len();
+                        for close in columns {
+                            group.append_column(&bytes, close)?;
+                        }
+                    }
                 }
             }
             group.close()?;
         }
     }
-    file.close()?;
-    Ok(by_arrow_rs)
+    Ok((file.into_inner()?, by_arrow_rs))
 }
 
 /// An encoded column chunk, or those of all the leaf columns of a type not encoded here
 enum Chunk {
     Shared(Bytes, Box<ColumnCloseResult>),
     ArrowRs(Vec<ArrowColumnChunk>),
+    /// The same in a file of their own
+    ArrowRsFile(Bytes, Vec<ColumnCloseResult>),
 }
 
 /// A leaf column's chunk, encoded here if it can be
@@ -241,7 +264,8 @@ fn one_leaf(
     let mut props = props.clone();
     if props.encoding(path).is_none() {
         let known = (!sample).then(|| props.dictionary_enabled(path));
-        let dictionary = match encode(leaf, descr, props.compression(path), known)? {
+        let cdc = props.content_defined_chunking();
+        let dictionary = match encode(leaf, descr, props.compression(path), known, cdc)? {
             Encoded::Chunk(bytes, close) => return Ok(Chunk::Shared(bytes, close)),
             Encoded::ForArrowRs { dictionary } => dictionary,
         };
@@ -250,7 +274,7 @@ fn one_leaf(
             .set_column_dictionary_enabled(path.clone(), dictionary)
             .build();
     }
-    encode_by_arrow_rs(schema, batches, &leaf.route, props, false).map(Chunk::ArrowRs)
+    encode_by_arrow_rs(schema, batches, &leaf.route, props, false)
 }
 
 // ---------------------------------------------------------------------------- levels
@@ -269,14 +293,11 @@ struct Node {
     nulls: OnceLock<Levels>,
     valid: [OnceLock<Levels>; 2],
     /// What `met` finds
-    met: OnceLock<Vec<Met>>,
-}
-
-/// The elements of a [`Part`], each once, in the order the entries first have them, and how
-/// many entries have each of the arrays' elements
-struct Met {
-    firsts: Vec<u32>,
-    times: Vec<u32>,
+    met: OnceLock<Vec<Vec<u32>>>,
+    /// With content-defined chunking, the pages of a leaf whose every element here is null
+    null_pages: OnceLock<Vec<PageLevels<'static>>>,
+    /// Those pages compressed: for a column with no dictionary, and for one with
+    null_data: [OnceLock<Option<Vec<Bytes>>>; 2],
 }
 
 /// The repetition levels, shared by the structs of one list
@@ -298,14 +319,48 @@ struct Part {
 }
 
 /// Encoded levels (RLE, with the length before them) and how many there are of each
+#[derive(Clone)]
 struct Levels {
     bytes: Vec<u8>,
     counts: Vec<i64>,
 }
 
+/// A data page's levels (none of a kind the column does not have)
+struct PageLevels<'a> {
+    entries: usize,
+    rep: Option<Cow<'a, Levels>>,
+    def: Option<Cow<'a, Levels>>,
+}
+
+impl PageLevels<'_> {
+    /// How many entries are values
+    fn values(&self) -> usize {
+        let last = |def: &Cow<Levels>| *def.counts.last().unwrap() as usize;
+        self.def.as_ref().map_or(self.entries, last)
+    }
+
+    fn rows(&self) -> usize {
+        let first = |rep: &Cow<Levels>| rep.counts[0] as usize;
+        self.rep.as_ref().map_or(self.entries, first)
+    }
+
+    /// The page's bytes, up to its values
+    fn bytes(&self) -> Vec<u8> {
+        let encoded = |levels: &'_ Option<Cow<Levels>>| match levels {
+            Some(levels) => levels.bytes.clone(),
+            None => Vec::new(),
+        };
+        let mut bytes = encoded(&self.rep);
+        if let Some(def) = &self.def {
+            bytes.extend_from_slice(&def.bytes);
+        }
+        bytes
+    }
+}
+
 impl Node {
     fn new(rep: Arc<Rep>, def: Vec<u8>, present: u8, parts: Vec<Part>) -> Self {
-        let (nulls, valid, met) = Default::default();
+        let (nulls, valid, met, null_pages, null_data) = Default::default();
         Node {
             rep,
             def,
@@ -314,6 +369,8 @@ impl Node {
             nulls,
             valid,
             met,
+            null_pages,
+            null_data,
         }
     }
 
@@ -484,19 +541,18 @@ impl Node {
         }
     }
 
-    /// Each part's elements by when they are first met, for the leaves under a dictionary,
+    /// Each part's elements, each once, in the order the entries first have them, for the leaves under a dictionary,
     /// whose arrays are as long as `arrays`
-    fn met(&self, arrays: &[ArrayRef]) -> &[Met] {
+    fn met(&self, arrays: &[ArrayRef]) -> &[Vec<u32>] {
         self.met.get_or_init(|| {
             let met = |(part, array): (&Part, &ArrayRef)| {
-                let (mut firsts, mut times) = (Vec::new(), vec![0; array.len()]);
+                let (mut firsts, mut seen) = (Vec::new(), vec![false; array.len()]);
                 for i in part.elements() {
-                    if times[i] == 0 {
+                    if !std::mem::replace(&mut seen[i], true) {
                         firsts.push(i as u32);
                     }
-                    times[i] += 1;
                 }
-                Met { firsts, times }
+                firsts
             };
             self.parts.iter().zip(arrays).map(met).collect()
         })
@@ -508,11 +564,30 @@ impl Node {
             .get_or_init(|| encode_levels(&self.rep.levels, self.rep.max))
     }
 
-    fn rows(&self) -> usize {
-        match self.rep.max {
-            0 => self.def.len(),
-            _ => self.rep_levels().counts[0] as usize,
+    /// The one page of a leaf here whose definition levels, `def`, are at most `max_def`
+    fn page<'a>(&'a self, def: &'a Levels, max_def: u8) -> PageLevels<'a> {
+        PageLevels {
+            entries: self.def.len(),
+            rep: (self.rep.max > 0).then(|| Cow::Borrowed(self.rep_levels())),
+            def: (max_def > 0).then_some(Cow::Borrowed(def)),
         }
+    }
+
+    /// Its pages, those after the first from the entries `starts`
+    fn pages(&self, def: &[u8], max_def: u8, starts: &[usize]) -> Vec<PageLevels<'static>> {
+        let ends = starts.iter().copied().chain([def.len()]);
+        let mut from = 0;
+        ends.map(|to| {
+            let page = std::mem::replace(&mut from, to)..to;
+            let encoded =
+                |levels: &[u8], max| Cow::Owned(encode_levels(&levels[page.clone()], max));
+            PageLevels {
+                entries: page.len(),
+                rep: (self.rep.max > 0).then(|| encoded(&self.rep.levels, self.rep.max)),
+                def: (max_def > 0).then(|| encoded(def, max_def)),
+            }
+        })
+        .collect()
     }
 }
 
@@ -869,7 +944,10 @@ impl<'a> Runs<'a> {
     }
 }
 
-/// Eight values of `width` bits (at most 16) in a row
+/// The most bits [`pack`] takes to a value: a dictionary of 65,536 entries
+const WIDEST: usize = 16;
+
+/// Eight values of `width` bits (at most [`WIDEST`]) in a row
 fn pack(eight: &[u32; 8], width: usize) -> u128 {
     let half = |v: &[u32]| {
         v.iter()
@@ -965,23 +1043,99 @@ fn hash_bytes(v: &[u8]) -> u64 {
     hasher.finish()
 }
 
-/// A column's values as they are gathered, one page of them
-#[derive(Default)]
+/// A column's values as they are gathered
 struct Values {
     /// PLAIN: the dictionary's entries or, without one, the values
     plain: Vec<u8>,
     /// Each value's entry in the dictionary, if it has one
     indices: Option<Vec<u32>>,
     entries: usize,
+    pages: Vec<PageValues>,
     /// The lowest and highest, as PLAIN writes them (a string without its length)
-    range: Option<(Vec<u8>, Vec<u8>)>,
+    range: OwnBounds,
+    order: BoundaryOrder,
+}
+
+/// One page of them
+struct PageValues {
+    /// Where they are in `indices` or, without a dictionary, in `plain`
+    at: Range<usize>,
+    /// The dictionary's entries by the end of the page
+    entries: usize,
+    range: OwnBounds,
     /// The strings' bytes
     bytes: Option<i64>,
 }
 
+impl Values {
+    /// No values, in `pages` pages
+    fn none(pages: usize, dictionary: bool, strings: bool) -> Self {
+        let page = || PageValues {
+            at: 0..0,
+            entries: 0,
+            range: None,
+            bytes: strings.then_some(0),
+        };
+        Values {
+            plain: Vec::new(),
+            indices: dictionary.then(Vec::new),
+            entries: 0,
+            pages: (0..pages).map(|_| page()).collect(),
+            range: None,
+            order: BoundaryOrder::ASCENDING,
+        }
+    }
+}
+
+/// The lowest and highest of some values
+type Bounds<'a> = Option<(&'a [u8], &'a [u8])>;
+
+#[inline]
+fn widen<'a, S: Source>(bounds: &mut Bounds<'a>, v: &'a [u8]) {
+    match bounds {
+        None => *bounds = Some((v, v)),
+        Some((low, high)) => {
+            if S::less(v, low) {
+                *low = v;
+            } else if S::less(high, v) {
+                *high = v;
+            }
+        }
+    }
+}
+
+/// The same, in memory of their own
+type OwnBounds = Option<(Vec<u8>, Vec<u8>)>;
+
+/// Those of all the pages, and the order the pages' own are in
+fn over_pages<S: Source>(pages: &[Bounds]) -> (OwnBounds, BoundaryOrder) {
+    let mut all: Bounds = None;
+    let (mut ascending, mut descending) = (true, true);
+    let mut last: Bounds = None;
+    for &(low, high) in pages.iter().flatten() {
+        if let Some((last_low, last_high)) = last {
+            ascending &= !S::less(low, last_low) && !S::less(high, last_high);
+            descending &= !S::less(last_low, low) && !S::less(last_high, high);
+        }
+        last = Some((low, high));
+        widen::<S>(&mut all, low);
+        widen::<S>(&mut all, high);
+    }
+    let order = match (ascending, descending) {
+        (true, _) => BoundaryOrder::ASCENDING,
+        (false, true) => BoundaryOrder::DESCENDING,
+        (false, false) => BoundaryOrder::UNORDERED,
+    };
+    (owned(all), order)
+}
+
+fn owned(bounds: Bounds) -> OwnBounds {
+    bounds.map(|(low, high)| (low.to_vec(), high.to_vec()))
+}
+
 enum Gathered {
     Values(Values),
-    /// More than a page
+    /// A page over the limit
     ForArrowRs {
         dictionary: bool,
     },
@@ -1049,14 +1203,15 @@ impl<T: parquet::data_type::AsBytes, const FLOAT: bool> Source for Words<'_, T, 
     }
 }
 
-/// Gather a leaf's `count` values in one page, with a dictionary unless its first are
+/// Gather a leaf's values, `counts` of them to a page, with a dictionary unless its first are
 /// mostly distinct (`dictionary` if that is known).
 fn gather<S: Source>(
     leaf: &Leaf,
     sources: &[S],
-    count: usize,
+    counts: &[usize],
     mut dictionary: Option<bool>,
 ) -> Gathered {
+    let count: usize = counts.iter().sum();
     if dictionary.is_none() && count < SAMPLE_MIN {
         dictionary = Some(true);
     }
@@ -1067,7 +1222,7 @@ fn gather<S: Source>(
                 // (entries are numbered as they are first met)
                 let met = || found.indices[..sample].iter().max().map_or(0, |&e| e + 1);
                 if dictionary.unwrap_or_else(|| met() as usize * 4 <= sample * 3) {
-                    return found.values::<S>();
+                    return found.values::<S>(counts);
                 }
                 dictionary = Some(false);
             }
@@ -1081,7 +1236,6 @@ fn gather<S: Source>(
         each(leaf, |b, i| {
             let v = sources[b].value(i);
             let entry = found.entry::<S>(v, found.indices.last().copied());
-            found.bytes += v.len() as i64;
             found.indices.push(entry);
             if found.indices.len() == sample && dictionary.is_none() {
                 dictionary = Some(found.table.entries * 4 <= sample * 3);
@@ -1121,27 +1275,106 @@ fn gather<S: Source>(
             if full {
                 return Gathered::ForArrowRs { dictionary: true };
             }
-            return found.values::<S>();
+            return found.values::<S>(counts);
         }
     }
-    let (mut plain, mut bytes, mut range, mut full) = (Vec::new(), 0, None, false);
+    let mut plain: Vec<u8> = Vec::new();
+    let mut pages: Vec<PageValues> = Vec::with_capacity(counts.len());
+    let mut bounds: Vec<Bounds> = vec![None; counts.len()];
+    let mut full = false;
+    // The page, the values left to it, and their bytes so far
+    let (mut left, mut from, mut bytes) = (counts[0], 0, 0);
+    let mut end = |pages: &mut Vec<PageValues>, to: usize, bytes: &mut i64| {
+        pages.push(PageValues {
+            at: std::mem::replace(&mut from, to)..to,
+            entries: 0,
+            range: None,
+            bytes: S::STRINGS.then_some(std::mem::take(bytes)),
+        });
+        counts.get(pages.len()).copied().unwrap_or(0)
+    };
     each(leaf, |b, i| {
+        while left == 0 {
+            left = end(&mut pages, plain.len(), &mut bytes);
+        }
         let v = sources[b].value(i);
         bytes += v.len() as i64;
         put::<S>(&mut plain, v);
-        widen::<S>(&mut range, v);
-        full = plain.len() >= PAGE_LIMIT;
+        widen::<S>(&mut bounds[pages.len()], v);
+        left -= 1;
+        full = plain.len() - pages.last().map_or(0, |p| p.at.end) >= PAGE_LIMIT;
         !full
     });
     if full {
         return Gathered::ForArrowRs { dictionary: false };
     }
+    while pages.len() < counts.len() {
+        end(&mut pages, plain.len(), &mut bytes);
+    }
+    let (range, order) = over_pages::<S>(&bounds);
+    for (page, bounds) in pages.iter_mut().zip(bounds) {
+        page.range = owned(bounds);
+    }
     Gathered::Values(Values {
         plain,
-        entries: 0,
         indices: None,
+        entries: 0,
+        pages,
         range,
-        bytes: S::STRINGS.then_some(bytes),
+        order,
+    })
+}
+
+/// Values that are `indices` to a dictionary, `plain`, whose entries are at `starts`
+fn with_dictionary<S: Source>(
+    plain: Vec<u8>,
+    starts: &[u32],
+    indices: Vec<u32>,
+    counts: &[usize],
+) -> Gathered {
+    let prefix = if S::STRINGS { 4 } else { 0 };
+    let entry = |e: usize| &plain[starts[e] as usize + prefix..starts[e + 1] as usize];
+    let mut pages = Vec::with_capacity(counts.len());
+    let mut bounds: Vec<Bounds> = vec![None; counts.len()];
+    // The last page with each entry, counted from 1
+    let mut seen = vec![0u32; starts.len() - 1];
+    let (mut from, mut entries) = (0, 0);
+    for (&count, bounds) in counts.iter().zip(&mut bounds) {
+        let at = from..from + count;
+        from = at.end;
+        let page = pages.len() as u32 + 1;
+        let mut bytes = 0;
+        for &e in &indices[at.clone()] {
+            let e = e as usize;
+            bytes += (starts[e + 1] - starts[e]) as i64 - prefix as i64;
+            if seen[e] != page {
+                seen[e] = page;
+                // (entries are numbered as they are first met)
+                entries = entries.max(e + 1);
+                widen::<S>(bounds, entry(e));
+            }
+        }
+        // arrow-rs's estimate of the page, its RleEncoder::max_buffer_size
+        let width = bits(entries.saturating_sub(1));
+        let size = 1 + count.div_ceil(8) * (1 + width).max(1 + width.div_ceil(8));
+        if size >= PAGE_LIMIT || width > WIDEST {
+            return Gathered::ForArrowRs { dictionary: true };
+        }
+        pages.push(PageValues {
+            at,
+            entries,
+            range: owned(*bounds),
+            bytes: S::STRINGS.then_some(bytes),
+        });
+    }
+    let (range, order) = over_pages::<S>(&bounds);
+    Gathered::Values(Values {
+        indices: Some(indices),
+        entries: starts.len() - 1,
+        pages,
+        range,
+        order,
+        plain,
     })
 }
 
@@ -1152,8 +1385,6 @@ struct Entries {
     /// Where each entry is in `plain`, and where the last ends
     starts: Vec<u32>,
     indices: Vec<u32>,
-    /// The bytes of all the values
-    bytes: i64,
 }
 
 impl Entries {
@@ -1163,7 +1394,6 @@ impl Entries {
             plain: Vec::new(),
             starts: vec![0],
             indices: Vec::with_capacity(count),
-            bytes: 0,
         }
     }
 
@@ -1187,29 +1417,10 @@ impl Entries {
         entry
     }
 
-    /// The column's values, if the page of them is under its limit (their dictionary being
-    /// under its own)
-    fn values<S: Source>(self) -> Gathered {
-        let entries = self.table.entries;
-        let width = bits(entries.saturating_sub(1));
-        // arrow-rs's estimate of the page, its RleEncoder::max_buffer_size
-        let eights = self.indices.len().div_ceil(8);
-        let page = 1 + eights * (1 + width).max(1 + width.div_ceil(8));
-        if page >= PAGE_LIMIT || width > 16 {
-            return Gathered::ForArrowRs { dictionary: true };
-        }
-        let mut range = None;
-        for w in self.starts.windows(2) {
-            let v = &self.plain[w[0] as usize + S::PREFIX..w[1] as usize];
-            widen::<S>(&mut range, v);
-        }
-        Gathered::Values(Values {
-            plain: self.plain,
-            entries,
-            indices: Some(self.indices),
-            range,
-            bytes: S::STRINGS.then_some(self.bytes),
-        })
+    /// The column's values, `counts` of them to a page, if each page is under its limit (their
+    /// dictionary being under its own)
+    fn values<S: Source>(self, counts: &[usize]) -> Gathered {
+        with_dictionary::<S>(self.plain, &self.starts, self.indices, counts)
     }
 }
 
@@ -1226,7 +1437,7 @@ fn gather_by_key<S: Source>(leaf: &Leaf, sources: &[S], count: usize) -> Option<
         let nulls = some_nulls(array);
         entries.clear();
         entries.resize(array.len(), NULL);
-        for i in met.firsts.iter().map(|&i| i as usize) {
+        for i in met.iter().map(|&i| i as usize) {
             if nulls.is_some_and(|n| n.is_null(i)) {
                 continue;
             }
@@ -1236,7 +1447,6 @@ fn gather_by_key<S: Source>(leaf: &Leaf, sources: &[S], count: usize) -> Option<
                 return None;
             }
             (entries[i], last) = (entry, Some(entry));
-            found.bytes += v.len() as i64 * met.times[i] as i64;
         }
         if nulls.is_none() {
             found.indices.extend(part.elements().map(|i| entries[i]));
@@ -1261,21 +1471,6 @@ fn put<S: Source>(plain: &mut Vec<u8>, v: &[u8]) {
         plain.extend_from_slice(&(v.len() as u32).to_le_bytes());
     }
     plain.extend_from_slice(v);
-}
-
-/// Widen a column's least and greatest values to `v`
-#[inline]
-fn widen<S: Source>(range: &mut Option<(Vec<u8>, Vec<u8>)>, v: &[u8]) {
-    match range {
-        None => *range = Some((v.to_vec(), v.to_vec())),
-        Some((low, high)) => {
-            if S::less(v, low) {
-                *low = v.to_vec();
-            } else if S::less(high, v) {
-                *high = v.to_vec();
-            }
-        }
-    }
 }
 
 /// Call `f` with the batch and index of each of the leaf's values, until it returns false
@@ -1347,18 +1542,20 @@ fn keyed_repeats<S: Source>(leaf: &Leaf, keyed: &Keyed, sources: &[S]) -> bool {
 
 enum Encoded {
     Chunk(Bytes, Box<ColumnCloseResult>),
-    /// Not one page, or with a value whose rules are arrow-rs's
+    /// With a page over the limit, or a value whose rules are arrow-rs's
     ForArrowRs {
         dictionary: bool,
     },
 }
 
-/// A leaf's column chunk, if it is one page, with a dictionary or not if that is `known`
+/// A leaf's column chunk, with a dictionary or not if that is `known`: one page, or with `cdc`
+/// those of content-defined chunking
 fn encode(
     leaf: &Leaf,
     descr: &ColumnDescPtr,
     compression: Compression,
     known: Option<bool>,
+    cdc: Option<&CdcOptions>,
 ) -> Result<Encoded> {
     let node = &*leaf.node;
     let max_def = node.present + leaf.nullable as u8;
@@ -1368,38 +1565,73 @@ fn encode(
         .arrays
         .iter()
         .all(|a| a.logical_null_count() == a.len());
+    let chunker = match cdc.map(Chunker::new) {
+        Some(None) => {
+            return Err(ParquetError::General(
+                "content-defined chunking of sizes that arrow-rs refuses".to_string(),
+            ))
+        }
+        chunker => chunker.flatten(),
+    };
     if null && leaf.nullable {
-        let def = node.nulls.get_or_init(|| encode_levels(&node.def, max_def));
-        let values = Values {
-            indices: (known != Some(false)).then(Vec::new),
-            bytes: (descr.physical_type() == Type::BYTE_ARRAY).then_some(0),
-            ..Values::default()
+        let dictionary = known != Some(false);
+        let none = |pages| {
+            let strings = descr.physical_type() == Type::BYTE_ARRAY;
+            Values::none(pages, dictionary, strings)
         };
-        return chunk(node, descr, def, values, compression);
+        let Some(chunker) = chunker else {
+            let def = node.nulls.get_or_init(|| encode_levels(&node.def, max_def));
+            let page = node.page(def, max_def);
+            return chunk(descr, &[page], none(1), compression, None);
+        };
+        let pages = node.null_pages.get_or_init(|| {
+            let (def, rep) = (&node.def, &node.rep.levels);
+            let starts = chunker.page_starts(def, rep, max_def, 0, |_| &[]);
+            node.pages(def, max_def, &starts)
+        });
+        let data = &node.null_data[dictionary as usize];
+        return chunk(descr, pages, none(pages.len()), compression, Some(data));
     }
     if leaf.arrays.iter().any(|a| a.data_type() == &DataType::Null) {
         return Ok(Encoded::ForArrowRs {
             dictionary: known.unwrap_or(true),
         });
     }
-    let own;
-    let def = if leaf.arrays.iter().all(|a| a.null_count() == 0) {
-        node.valid[leaf.nullable as usize]
-            .get_or_init(|| encode_levels(&node.def_below_all(leaf.nullable), max_def))
-    } else {
+    let valid = leaf.arrays.iter().all(|a| a.null_count() == 0);
+    let below = || {
+        if valid {
+            return node.def_below_all(leaf.nullable);
+        }
         let nulls: Vec<_> = leaf.arrays.iter().map(|a| some_nulls(a)).collect();
-        own = encode_levels(&node.def_below(&nulls), max_def);
-        &own
+        node.def_below(&nulls)
     };
-    let count = match max_def {
-        0 => node.def.len(),
-        max => def.counts[max as usize] as usize,
+    let own;
+    let pages = if let Some(chunker) = chunker {
+        let def = below();
+        let starts = match page_starts(chunker, leaf, descr, &def, max_def) {
+            Some(starts) => starts,
+            None => {
+                return Ok(Encoded::ForArrowRs {
+                    dictionary: known.unwrap_or(true),
+                })
+            }
+        };
+        node.pages(&def, max_def, &starts)
+    } else {
+        let def = if valid {
+            node.valid[leaf.nullable as usize].get_or_init(|| encode_levels(&below(), max_def))
+        } else {
+            own = encode_levels(&below(), max_def);
+            &own
+        };
+        vec![node.page(def, max_def)]
     };
+    let counts: Vec<usize> = pages.iter().map(PageLevels::values).collect();
     let hidden = match &leaf.keyed {
         Some(k) => !k.whole || (0..k.keys.len()).any(|b| k.lists(b, &leaf.route).1),
         None => {
             let all = leaf.arrays.iter().map(|a| a.len() - a.null_count());
-            count != all.sum::<usize>()
+            counts.iter().sum::<usize>() != all.sum::<usize>()
         }
     };
     // What arrow-rs has rules of its own for: another meaning of the type (an extension
@@ -1425,7 +1657,7 @@ fn encode(
                 return Ok(Encoded::ForArrowRs { dictionary });
             }
             let known = known.or_else(|| hidden.then(sampled));
-            gather(leaf, &sources, count, known)
+            gather(leaf, &sources, &counts, known)
         }};
     }
     let arrays = leaf.arrays.iter();
@@ -1440,51 +1672,95 @@ fn encode(
         }
     };
     match gathered {
-        Gathered::Values(values) => chunk(node, descr, def, values, compression),
+        Gathered::Values(values) => chunk(descr, &pages, values, compression, None),
         Gathered::ForArrowRs { dictionary } => Ok(Encoded::ForArrowRs { dictionary }),
     }
 }
 
-/// A chunk of one data page: its bytes, and what arrow-rs says of it in the footer
-fn chunk(
-    node: &Node,
+/// Where the pages after the first start for a leaf with values, as arrow-rs hashes them; None
+/// if it is of a type not encoded here, or of arrays in several record batches
+fn page_starts(
+    chunker: Chunker,
+    leaf: &Leaf,
     descr: &ColumnDescPtr,
-    def: &Levels,
+    def: &[u8],
+    max_def: u8,
+) -> Option<Vec<usize>> {
+    let [array] = &leaf.arrays[..] else {
+        return None;
+    };
+    fn starts<S: Source>(
+        chunker: Chunker,
+        source: S,
+        (def, rep): (&[u8], &[u8]),
+        max_def: u8,
+        items: u8,
+    ) -> Vec<usize> {
+        chunker.page_starts(def, rep, max_def, items, |i| source.value(i))
+    }
+    let levels = (def, &leaf.node.rep.levels[..]);
+    let items = descr.repeated_ancestor_def_level() as u8;
+    Some(match array.data_type() {
+        DataType::Utf8 => starts(chunker, strings::<i32>(array), levels, max_def, items),
+        DataType::LargeUtf8 => starts(chunker, strings::<i64>(array), levels, max_def, items),
+        DataType::Int64 => {
+            let words = Words::<i64, false>(array.as_primitive::<Int64Type>().values());
+            starts(chunker, words, levels, max_def, items)
+        }
+        DataType::Float64 => {
+            let words = Words::<f64, true>(array.as_primitive::<Float64Type>().values());
+            starts(chunker, words, levels, max_def, items)
+        }
+        _ => return None,
+    })
+}
+
+/// A chunk of these pages: its bytes, and what arrow-rs says of it in the footer. The data
+/// pages are compressed into `shared`, or taken from it, if there is one.
+fn chunk(
+    descr: &ColumnDescPtr,
+    pages: &[PageLevels],
     values: Values,
     compression: Compression,
+    shared: Option<&OnceLock<Option<Vec<Bytes>>>>,
 ) -> Result<Encoded> {
     let Compression::ZSTD(level) = compression else {
         return Err(ParquetError::General(format!("not zstd: {compression}")));
     };
     let level = level.compression_level();
-    let entries = node.def.len();
-    let count = if descr.max_def_level() == 0 {
-        entries
-    } else {
-        def.counts[descr.max_def_level() as usize] as usize
+    // Each page's bytes, compressed, and how many they were
+    let encode = |(page, of): (&PageLevels, &PageValues)| -> Result<(Bytes, usize)> {
+        let mut bytes = page.bytes();
+        match &values.indices {
+            Some(indices) => {
+                let width = bits(of.entries.saturating_sub(1));
+                encode_indices(&indices[of.at.clone()], width, &mut bytes);
+            }
+            None => bytes.extend_from_slice(&values.plain[of.at.clone()]),
+        }
+        Ok((compress(&bytes, level)?, bytes.len()))
     };
-    let nulls = (entries - count) as u64;
-    let rows = node.rows();
-    let rep = if node.rep.max > 0 {
-        &node.rep_levels().bytes[..]
-    } else {
-        &[]
+    let each = pages.iter().zip(&values.pages);
+    let data: Vec<(Bytes, usize)> = match shared {
+        None => each.map(encode).collect::<Result<_>>()?,
+        Some(shared) => {
+            let compressed = shared.get_or_init(|| {
+                let data: Result<Vec<_>> = each.map(encode).collect();
+                Some(data.ok()?.into_iter().map(|(data, _)| data).collect())
+            });
+            let failed = || ParquetError::General("zstd failed".to_string());
+            let compressed = compressed.as_ref().ok_or_else(failed)?.iter().cloned();
+            let width = values.indices.is_some() as usize;
+            let size = |p: &PageLevels| {
+                let encoded = |l: &Option<Cow<Levels>>| l.as_ref().map_or(0, |l| l.bytes.len());
+                encoded(&p.rep) + encoded(&p.def) + width
+            };
+            compressed.zip(pages.iter().map(size)).collect()
+        }
     };
-    let def_bytes = if descr.max_def_level() > 0 {
-        &def.bytes[..]
-    } else {
-        &[]
-    };
-    let mut page = [rep, def_bytes].concat();
-    match &values.indices {
-        Some(i) => encode_indices(i, bits(values.entries.saturating_sub(1)), &mut page),
-        None => page.extend_from_slice(&values.plain),
-    }
-    let (data, size) = (compress(&page, level)?, page.len());
 
-    let mut out = TrackedWrite::new(Vec::with_capacity(
-        data.len() + values.plain.len() / 2 + 128,
-    ));
+    let size: usize = data.iter().map(|(data, _)| data.len() + 64).sum();
+    let mut out = TrackedWrite::new(Vec::with_capacity(size + values.plain.len() / 2 + 128));
     let mut sizes = (0, 0);
     let mut write = |page: CompressedPage| -> Result<(u64, usize)> {
         let spec = SerializedPageWriter::new(&mut out).write_page(page)?;
@@ -1498,19 +1774,19 @@ fn chunk(
     }
     // In the order of the pages in the file
     let mut stats = Vec::new();
-    let mut stat = |page_type, encoding| {
+    let mut stat = |page_type, encoding, count| {
         encodings.push(encoding);
         stats.push(PageEncodingStats {
             page_type,
             encoding,
-            count: 1,
+            count,
         });
     };
     let mut encoding = Encoding::PLAIN;
     let mut dictionary_offset = None;
     if values.indices.is_some() {
         encoding = Encoding::RLE_DICTIONARY;
-        stat(PageType::DICTIONARY_PAGE, Encoding::PLAIN);
+        stat(PageType::DICTIONARY_PAGE, Encoding::PLAIN, 1);
         let page = Page::DictionaryPage {
             buf: compress(&values.plain, level)?,
             num_values: values.entries as u32,
@@ -1519,52 +1795,58 @@ fn chunk(
         };
         dictionary_offset = Some(write(CompressedPage::new(page, values.plain.len()))?.0 as i64);
     }
-    stat(PageType::DATA_PAGE, encoding);
-    let page = Page::DataPage {
-        buf: data,
-        num_values: entries as u32,
-        encoding,
-        def_level_encoding: Encoding::RLE,
-        rep_level_encoding: Encoding::RLE,
-        statistics: None,
-    };
-    let (offset, written) = write(CompressedPage::new(page, size))?;
+    stat(PageType::DATA_PAGE, encoding, pages.len() as i32);
 
-    let histogram = |levels: &Levels, max: i16| {
-        let mut histogram = LevelHistogram::try_new(max)?;
-        levels
-            .counts
-            .iter()
-            .enumerate()
-            .for_each(|(l, &n)| histogram.increment_by(l as i16, n));
-        Some(histogram)
-    };
-    let def_histogram = histogram(def, descr.max_def_level());
-    let rep_histogram = match node.rep.max {
-        0 => None,
-        max => histogram(node.rep_levels(), max as i16),
-    };
-    let nan_count = (descr.physical_type() == Type::DOUBLE).then_some(0i64);
     let mut index = ColumnIndexBuilder::new(descr.physical_type());
-    let all_null = entries as u64 == nulls;
-    match &values.range {
-        _ if all_null => index.append(true, vec![], vec![], nulls as i64, nan_count),
-        None => index.to_invalid(),
-        Some((low, high)) => {
-            let (low, high) = match descr.physical_type() {
-                Type::BYTE_ARRAY => (cut_low(low).0, cut_high(high).0),
-                _ => (low.clone(), high.clone()),
-            };
-            index.append(false, low, high, nulls as i64, nan_count);
-        }
-    }
-    index.append_histograms(&rep_histogram, &def_histogram);
-    index.set_boundary_order(parquet::basic::BoundaryOrder::ASCENDING);
     let mut offsets = OffsetIndexBuilder::new();
-    offsets.append_row_count(rows as i64);
-    offsets.append_unencoded_byte_array_data_bytes(values.bytes);
-    offsets.append_offset_and_size(offset as i64, written as i32);
+    let mut data_offset = None;
+    let (mut entries, mut rows, mut nulls) = (0, 0, 0);
+    let mut counts: [Option<Vec<i64>>; 2] = [None, None];
+    let nan_count = (descr.physical_type() == Type::DOUBLE).then_some(0i64);
+    for ((page, of), (data, size)) in pages.iter().zip(&values.pages).zip(data) {
+        let data = Page::DataPage {
+            buf: data,
+            num_values: page.entries as u32,
+            encoding,
+            def_level_encoding: Encoding::RLE,
+            rep_level_encoding: Encoding::RLE,
+            statistics: None,
+        };
+        let (offset, written) = write(CompressedPage::new(data, size))?;
+        data_offset.get_or_insert(offset as i64);
+        let page_nulls = page.entries - page.values();
+        match &of.range {
+            _ if page_nulls == page.entries => {
+                index.append(true, vec![], vec![], page_nulls as i64, nan_count)
+            }
+            None => index.to_invalid(),
+            Some((low, high)) => {
+                let (low, high) = match descr.physical_type() {
+                    Type::BYTE_ARRAY => (cut_low(low).0, cut_high(high).0),
+                    _ => (low.clone(), high.clone()),
+                };
+                index.append(false, low, high, page_nulls as i64, nan_count);
+            }
+        }
+        let levels = [&page.rep, &page.def].map(|l| l.as_ref().map(|l| &l.counts[..]));
+        let [rep, def] = levels.map(histogram);
+        index.append_histograms(&rep, &def);
+        for (sum, page) in counts.iter_mut().zip(levels) {
+            let Some(page) = page else { continue };
+            let sum = sum.get_or_insert_with(|| vec![0; page.len()]);
+            sum.iter_mut().zip(page).for_each(|(s, n)| *s += n);
+        }
+        offsets.append_row_count(page.rows() as i64);
+        offsets.append_unencoded_byte_array_data_bytes(of.bytes);
+        offsets.append_offset_and_size(offset as i64, written as i32);
+        entries += page.entries;
+        rows += page.rows();
+        nulls += page_nulls;
+    }
+    index.set_boundary_order(values.order);
 
+    let [rep, def] = counts.each_ref().map(|c| histogram(c.as_deref()));
+    let bytes = values.pages.iter().map(|p| p.bytes).sum();
     let metadata = ColumnChunkMetaData::builder(descr.clone())
         .set_compression(compression)
         .set_encodings_mask(EncodingMask::new_from_encodings(encodings.iter()))
@@ -1572,12 +1854,12 @@ fn chunk(
         .set_total_uncompressed_size(sizes.0)
         .set_total_compressed_size(sizes.1)
         .set_num_values(entries as i64)
-        .set_data_page_offset(offset as i64)
+        .set_data_page_offset(data_offset.unwrap_or(0))
         .set_dictionary_page_offset(dictionary_offset)
-        .set_statistics(statistics(descr, values.range, nulls))
-        .set_unencoded_byte_array_data_bytes(values.bytes)
-        .set_repetition_level_histogram(rep_histogram)
-        .set_definition_level_histogram(def_histogram)
+        .set_statistics(statistics(descr, values.range, nulls as u64))
+        .set_unencoded_byte_array_data_bytes(bytes)
+        .set_repetition_level_histogram(rep)
+        .set_definition_level_histogram(def)
         .build()?;
     let bytes: Bytes = out.into_inner()?.into();
     let close = ColumnCloseResult {
@@ -1595,7 +1877,18 @@ fn chunk(
     Ok(Encoded::Chunk(bytes, Box::new(close)))
 }
 
-fn statistics(descr: &ColumnDescPtr, range: Option<(Vec<u8>, Vec<u8>)>, nulls: u64) -> Statistics {
+/// The histogram of a column's levels, `counts` of each; None if it has no such levels
+fn histogram(counts: Option<&[i64]>) -> Option<LevelHistogram> {
+    let of = |counts: &[i64]| LevelHistogram::try_new(counts.len() as i16 - 1);
+    let (Some(counts), Some(mut histogram)) = (counts, counts.and_then(of)) else {
+        return None;
+    };
+    let each = counts.iter().enumerate();
+    each.for_each(|(l, &n)| histogram.increment_by(l as i16, n));
+    Some(histogram)
+}
+
+fn statistics(descr: &ColumnDescPtr, range: OwnBounds, nulls: u64) -> Statistics {
     let signed = descr.sort_order().is_signed();
     macro_rules! words {
         ($type:ty, $nans:expr) => {{
@@ -1685,14 +1978,15 @@ fn compress(data: &[u8], level: i32) -> Result<Bytes> {
 
 /// The leaf columns under the field on `route` by arrow-rs's own writers: the table cut down
 /// to that field, for which arrow-rs computes only its levels. With `sample`, `props` do not
-/// say which take no dictionary.
+/// say which take no dictionary. With content-defined chunking, which arrow-rs has in its
+/// whole writer alone, they are written as a file.
 fn encode_by_arrow_rs(
     schema: &SchemaRef,
     batches: &[RecordBatch],
     route: &[usize],
     mut props: WriterProperties,
     sample: bool,
-) -> Result<Vec<ArrowColumnChunk>> {
+) -> Result<Chunk> {
     let cut = cut_schema(schema, route);
     let columns: Vec<ArrayRef> = batches
         .iter()
@@ -1705,6 +1999,16 @@ fn encode_by_arrow_rs(
             props = builder.set_column_dictionary_enabled(path, false).build();
         }
     }
+    if props.content_defined_chunking().is_some() {
+        // (the sorting columns are numbered in the whole schema)
+        let props = props.into_builder().set_sorting_columns(None).build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), cut.clone(), Some(props))?;
+        for column in &columns {
+            writer.write(&RecordBatch::try_new(cut.clone(), vec![column.clone()])?)?;
+        }
+        let bytes = Bytes::from(writer.into_inner()?);
+        return read_chunks(bytes);
+    }
     let writer = ArrowWriter::try_new(std::io::sink(), cut.clone(), Some(props))?;
     let (_, factory) = writer.into_serialized_writer()?;
     let mut writers = factory.create_column_writers(0)?;
@@ -1716,7 +2020,21 @@ fn encode_by_arrow_rs(
             writer.write(&leaf)?;
         }
     }
-    writers.into_iter().map(|w| w.close()).collect()
+    let chunks: Result<_> = writers.into_iter().map(|w| w.close()).collect();
+    chunks.map(Chunk::ArrowRs)
+}
+
+/// The column chunks of a file of one row group
+fn read_chunks(bytes: Bytes) -> Result<Chunk> {
+    let input = Input::new(PathBuf::from("a row group"), bytes)
+        .map_err(|e| ParquetError::General(e.to_string()))?;
+    let [group] = input.metadata.row_groups() else {
+        let what = "not one row group in a column's file";
+        return Err(ParquetError::General(what.to_string()));
+    };
+    let chunks = (0..group.num_columns()).map(|c| input.chunk(0, c));
+    let chunks = chunks.collect();
+    Ok(Chunk::ArrowRsFile(input.file, chunks))
 }
 
 fn cut_schema(schema: &SchemaRef, route: &[usize]) -> SchemaRef {
@@ -1800,28 +2118,69 @@ mod tests {
         }
     }
 
-    /// Write `batches` with the levels shared and not, and check that the files are the same;
-    /// returns how many column chunks were arrow-rs's.
+    /// Content-defined chunks of about 100 bytes, of some thousands, and of the default sizes
+    fn chunk_sizes() -> [CdcOptions; 3] {
+        let sizes = |min_chunk_size, max_chunk_size, norm_level| CdcOptions {
+            min_chunk_size,
+            max_chunk_size,
+            norm_level,
+        };
+        [
+            sizes(40, 400, 0),
+            sizes(1_000, 9_000, 1),
+            CdcOptions::default(),
+        ]
+    }
+
+    /// Write `batches` with the levels shared and not, and check that the files are the same,
+    /// with content-defined chunking too; returns how many column chunks were arrow-rs's
+    /// (without it: with it they are to be no more, in the row groups of one batch).
     fn same_files(name: &str, batches: &[RecordBatch], options: &WriteOptions) -> usize {
         let schema = batches[0].schema();
-        let write = |shared_levels: bool| {
+        let write = |shared_levels: bool, cdc: Option<CdcOptions>| {
             let options = WriteOptions {
                 shared_levels,
+                content_defined_chunking: cdc,
                 ..options.clone()
             };
             let file = NamedTempFile::new().unwrap();
             write_batches(file.path(), schema.clone(), batches.to_vec(), &options).unwrap();
             std::fs::read(file.path()).unwrap()
         };
-        assert!(write(true) == write(false), "{name}: another file");
+        assert!(
+            write(true, None) == write(false, None),
+            "{name}: another file"
+        );
         // Once more, for the count
         let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         let max_rows = options.max_row_group_rows.unwrap_or(usize::MAX);
         let sample = options.adaptive_dictionary && rows <= max_rows && samples(&schema);
         let props = properties(&schema, batches, options, !sample).unwrap();
         let groups = row_groups(batches.to_vec(), max_rows);
-        let file = NamedTempFile::new().unwrap();
-        super::write(file.reopen().unwrap(), &schema, &groups, &props, sample).unwrap()
+        let (_, by_arrow_rs) = super::write(Vec::new(), &schema, &groups, &props, sample).unwrap();
+        for cdc in chunk_sizes() {
+            assert!(
+                write(true, Some(cdc)) == write(false, Some(cdc)),
+                "{name}: another file with {cdc:?}"
+            );
+            let options = WriteOptions {
+                content_defined_chunking: Some(cdc),
+                ..options.clone()
+            };
+            let props = properties(&schema, batches, &options, true).unwrap();
+            let single = groups.iter().filter(|batches| batches.len() == 1);
+            let counts = single.map(|batches| {
+                let group = std::slice::from_ref(batches);
+                super::write(Vec::new(), &schema, group, &props, false)
+                    .unwrap()
+                    .1
+            });
+            assert!(
+                counts.sum::<usize>() <= by_arrow_rs,
+                "{name}: more are arrow-rs's with {cdc:?}"
+            );
+        }
+        by_arrow_rs
     }
 
     fn batch(columns: Vec<(&str, ArrayRef)>) -> RecordBatch {
@@ -2049,9 +2408,10 @@ mod tests {
             RecordBatch::try_new(plain.clone(), columns.collect()).unwrap()
         };
         let whole: Vec<RecordBatch> = batches.iter().map(written_out).collect();
-        let write = |batches: &[RecordBatch], shared_levels: bool| {
+        let write = |batches: &[RecordBatch], shared_levels: bool, cdc: Option<CdcOptions>| {
             let options = WriteOptions {
                 shared_levels,
+                content_defined_chunking: cdc,
                 ..options.clone()
             };
             let file = NamedTempFile::new().unwrap();
@@ -2059,16 +2419,30 @@ mod tests {
             write_batches(file.path(), schema, batches.to_vec(), &options).unwrap();
             std::fs::read(file.path()).unwrap()
         };
-        let want = write(&whole, false);
-        assert!(write(batches, true) == want, "{name}: another file");
-        assert!(write(batches, false) == want, "{name}: another file, plain");
+        let want = write(&whole, false, None);
+        assert!(write(batches, true, None) == want, "{name}: another file");
+        assert!(
+            write(batches, false, None) == want,
+            "{name}: another file, plain"
+        );
+        for cdc in chunk_sizes() {
+            let want = write(&whole, false, Some(cdc));
+            for shared_levels in [true, false] {
+                assert!(
+                    write(batches, shared_levels, Some(cdc)) == want,
+                    "{name}: another file with {cdc:?}, shared levels {shared_levels}"
+                );
+            }
+        }
         let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         let one = options.max_row_group_rows.is_none_or(|max| rows <= max);
         (options.adaptive_dictionary && one && samples(&plain)).then(|| {
             let props = properties(&plain, batches, options, false).unwrap();
             let groups = row_groups(batches.to_vec(), rows.max(1));
             let file = NamedTempFile::new().unwrap();
-            super::write(file.reopen().unwrap(), &plain, &groups, &props, true).unwrap()
+            super::write(file.reopen().unwrap(), &plain, &groups, &props, true)
+                .unwrap()
+                .1
         })
     }
 
@@ -2297,6 +2671,62 @@ mod tests {
         assert_eq!(same_files("row groups", &parts, &options), 0);
     }
 
+    /// Columns of many pages: with no nulls allowed (so no definition levels, or fewer), and
+    /// with their pages' statistics in every order, some pages all null.
+    #[test]
+    fn pages_in_every_order() {
+        let n = 4000;
+        let ints = |value: &dyn Fn(usize) -> Option<i64>| -> ArrayRef {
+            Arc::new(Int64Array::from_iter((0..n).map(value)))
+        };
+        let texts = |value: &dyn Fn(usize) -> usize| -> ArrayRef {
+            let text = |i| Some(format!("{:05}", value(i)));
+            Arc::new(StringArray::from_iter((0..n).map(text)))
+        };
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            ("up", ints(&|i| Some(i as i64))),
+            ("down", ints(&|i| Some(-(i as i64)))),
+            ("one", ints(&|_| Some(7))),
+            ("up in steps", ints(&|i| Some(i as i64 / 900))),
+            ("down in steps", ints(&|i| Some(-(i as i64) / 900))),
+            ("up and down", ints(&|i| Some((i as i64 - 2000).abs()))),
+            ("text up", texts(&|i| i / 3)),
+            ("text down", texts(&|i| (n - i) / 3)),
+        ];
+        let gaps = |i: usize| (i % 2000 < 1000).then_some(-(i as i64));
+        let fields = columns.iter().map(|(name, column)| {
+            // (only what has no nulls can be under a field that allows none)
+            Field::new(*name, column.data_type().clone(), false)
+        });
+        let fields: Fields = fields.collect();
+        let arrays: Vec<ArrayRef> = columns.iter().map(|(_, a)| a.clone()).collect();
+        let nested = StructArray::new(fields.clone(), arrays.clone(), None);
+        let item = Arc::new(Field::new("item", nested.data_type().clone(), false));
+        let offsets = arrow_buffer::OffsetBuffer::from_lengths([4; 1000]);
+        let lists = GenericListArray::<i32>::new(item, offsets, Arc::new(nested), None);
+        let required = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap();
+        let lists = RecordBatch::try_from_iter([("a", Arc::new(lists) as ArrayRef)]).unwrap();
+        let mut nullable = columns;
+        nullable.push(("gaps", ints(&gaps)));
+        for adaptive_dictionary in [true, false] {
+            for max_row_group_rows in [None, Some(700)] {
+                let options = WriteOptions {
+                    adaptive_dictionary,
+                    max_row_group_rows,
+                    ..shared()
+                };
+                for (name, batch) in [
+                    ("required", &required),
+                    ("nullable", &batch(nullable.clone())),
+                    ("in lists", &lists),
+                ] {
+                    let batches = std::slice::from_ref(batch);
+                    assert_eq!(same_files(name, batches, &options), 0, "{name}");
+                }
+            }
+        }
+    }
+
     /// Options the encoder does not take leave the whole write as it is without it.
     #[test]
     fn options_that_turn_it_off() {
@@ -2308,10 +2738,6 @@ mod tests {
             },
             WriteOptions {
                 compression: Compression::UNCOMPRESSED,
-                ..shared()
-            },
-            WriteOptions {
-                content_defined_chunking: Some(Default::default()),
                 ..shared()
             },
         ] {

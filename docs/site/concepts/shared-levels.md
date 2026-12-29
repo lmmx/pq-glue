@@ -26,7 +26,8 @@ Columns of strings, 64-bit integers and 64-bit floats, or of nulls alone, at any
 lists and structs. Everything else is written by arrow-rs, as without the option:
 
 - a column of any other type, such as a boolean, a 32-bit integer, a timestamp or a map;
-- a column of more than a page (1 MiB) in a row group, or with a dictionary of more;
+- a column of more than a page (1 MiB) in a row group, or with a dictionary of more (or,
+  with content-defined chunking, of more than 65,536 values);
 - a column that `column_encoding` names, or that holds a NaN.
 
 Each such column is left to arrow-rs by itself: the columns beside it keep the saving. The
@@ -46,8 +47,17 @@ schema = pa.schema([("id", pa.string()), ("snaks", pa.list_(snak))])
 ['snaks.list.element.rank']
 ```
 
-It has no effect with a `compression` other than "zstd", or with
-`content_defined_chunking`, and the "pyarrow" engine does not have it.
+It has no effect with a `compression` other than "zstd", and the "pyarrow" engine does not
+have it.
+
+## With content-defined chunking
+
+`content_defined_chunking` ends a column's data pages where its own levels and values say,
+which it finds by hashing them all. Columns of nulls alone under one list or struct have the
+same levels, so with `shared_levels` their pages are found, encoded and compressed once.
+
+A column may then have many pages: it is each page, not the column, that must be under 1 MiB.
+A row group whose rows are in several record batches is left to arrow-rs whole.
 
 ## Structs that many rows repeat
 
@@ -60,4 +70,4 @@ no other form for it, and the file is the one that the structs written out in fu
 give, byte for byte, its Arrow schema included. With `shared_levels`, and the other options as
 they are by default, the structs are never written out in memory. Each of their strings is
 looked up once, and only the levels and the indices are made for each row. Without it, or
-with more than one row group, the structs are written out first.
+with more than one row group or `content_defined_chunking`, the structs are written out first.
